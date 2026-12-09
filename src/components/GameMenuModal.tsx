@@ -30,6 +30,8 @@ interface GameMenuModalProps {
   open: boolean;
   initialTab?: MenuTab;
   gameState: GameState;
+  cameraMode: 'third_person' | 'isometric_25d';
+  onSetCameraMode: (mode: 'third_person' | 'isometric_25d') => void;
   onClose: () => void;
   onUsePotionOnParty: (partyIndex: number) => void;
   onRebirthCreature: (partyIndex: number) => void;
@@ -43,6 +45,8 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
   open,
   initialTab = 'party',
   gameState,
+  cameraMode,
+  onSetCameraMode,
   onClose,
   onUsePotionOnParty,
   onRebirthCreature,
@@ -471,6 +475,34 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
                 </div>
                 <div>
                   Zonas descubiertas: <strong className="text-slate-100">{gameState.discoveredMaps.length}/2</strong>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5">
+                <div className="text-xs font-semibold text-slate-300 mb-2">Cámara</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSetCameraMode('third_person')}
+                    className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-semibold transition ${
+                      cameraMode === 'third_person'
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <span className="text-[10px] uppercase tracking-wider opacity-75">Tercera persona</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSetCameraMode('isometric_25d')}
+                    className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-semibold transition ${
+                      cameraMode === 'isometric_25d'
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <span className="text-[10px] uppercase tracking-wider opacity-75">Isométrica 2.5D</span>
+                  </button>
                 </div>
               </div>
 

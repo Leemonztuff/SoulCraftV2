@@ -673,6 +673,88 @@ export class BattleArenaLayer {
     return val;
   }
 
+  /**
+   * Setup battle on the existing world terrain instead of a separate arena map.
+   * Tiles are projected using tacticalCellToWorld shifted to the player's world position.
+   * Units rest at real terrain height via sampleTerrainWorldZ.
+   */
+  public setupBattleOnWorld(
+    map: TerrainMapData,
+    battle: BattleState,
+    playerWorldX: number,
+    playerWorldY: number
+  ): void {
+    this.clearArenaMeshes();
+    this.activeTerrain = map;
+    this.lastBattleRef = battle;
+
+    const centerX = playerWorldX;
+    const centerY = playerWorldY;
+
+    // 1. Build 7x7 interactive 3D ground tiles & highlight planes on top of existing terrain
+    const half = BATTLE_CELL_SIZE * 0.48;
+    const hitGeo = new THREE.PlaneGeometry(BATTLE_CELL_SIZE * 0.96, BATTLE_CELL_SIZE * 0.96);
+    const hlGeo = new THREE.PlaneGeometry(BATTLE_CELL_SIZE * 0.88, BATTLE_CELL_SIZE * 0.88);
+    const borderPoints = [
+      new THREE.Vector3(-half, -half, 0),
+      new THREE.Vector3(half, -half, 0),
+      new THREE.Vector3(half, half, 0),
+      new THREE.Vector3(-half, half, 0),
+    ];
+    const borderGeo = new THREE.BufferGeometry().setFromPoints(borderPoints);
+
+    for (const tile of battle.tiles) {
+      const { worldX, worldY } = tacticalCellToWorld(tile.x, tile.y);
+      // Shift to player position
+      const wx = centerX + worldX;
+      const wy = centerY + worldY;
+      const z = sampleTerrainWorldZ(map, wx, wy);
+
+      const hitMat = new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0.0,
+        depthWrite: false,
+      });
+      const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+      hitMesh.position.set(wx, wy, z + 5);
+      hitMesh.userData.battleTile = { gx: tile.x, gy: tile.y };
+
+      const highlightMat = new THREE.MeshBasicMaterial({
+        color: '#38bdf8',
+        transparent: true,
+        opacity: 0.0,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const highlightMesh = new THREE.Mesh(hlGeo, highlightMat);
+      highlightMesh.position.set(wx, wy, z + 3.8);
+      highlightMesh.visible = false;
+
+      const borderMat = new THREE.LineBasicMaterial({
+        color: tile.kind === 'high_ground' ? '#fbbf24' : '#94a3b8',
+        transparent: true,
+        opacity: tile.kind === 'obstacle' ? 0.12 : 0.35,
+      });
+      const borderLine = new THREE.LineLoop(borderGeo, borderMat);
+      borderLine.position.set(wx, wy, z + 3.2);
+
+      this.tilesGroup.add(hitMesh, highlightMesh, borderLine);
+      this.tileVisuals.push({
+        gx: tile.x,
+        gy: tile.y,
+        hitMesh,
+        highlightMesh,
+        highlightMat,
+        borderLine,
+        borderMat,
+      });
+    }
+
+    this.syncBattleState(battle);
+  }
+
   public getSelectedUnitWorldPos(): { x: number; y: number } | null {
     const battle = this.lastBattleRef;
     if (!battle) return null;

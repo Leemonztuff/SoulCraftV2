@@ -41,7 +41,6 @@ import {
 } from './w3xOverlay';
 import { GameWorldLayer } from './GameWorldLayer';
 import { BattleArenaLayer, ProjectedBattleUnit } from './BattleArenaLayer';
-import { BattleArenaSceneData, buildBattleArenaSceneData } from '../game/battleArenaMap';
 import { WORLD_MAPS, isWorldPositionWalkable, sampleTerrainWorldZ } from '../game/maps';
 import { AppScreenMode, GameState, MapId, MapPropPlacement } from '../game/types';
 
@@ -153,6 +152,7 @@ export class TerrainSceneController {
   private currentShowGrid = false;
   private currentWireframe = false;
   private currentExtended8x4 = false;
+  private currentCameraMode: 'third_person' | 'isometric_25d' = 'third_person';
 
   private overlayOptions: W3xOverlayOptions = {
     showMarkers: true,
@@ -224,8 +224,14 @@ export class TerrainSceneController {
   private gameWorldLayer: GameWorldLayer;
   private battleArenaLayer: BattleArenaLayer;
   private isBattleActive = false;
-  private battleArenaData: BattleArenaSceneData | null = null;
+  private battleDome: THREE.Mesh | null = null;
   private lastBattleMoveRayMs = 0;
+
+  // Fade transition state for entering/exiting battle dome
+  private fadeAlpha = 0; // 0 = fully transparent (exploration), 1 = fully opaque (battle dome)
+  private fadeTargetAlpha = 0;
+  private fadeSpeed = 1.5; // alpha units per second
+  private fadeMaterial: THREE.MeshBasicMaterial | null = null;
   private gameStateSnapshot: GameState | null = null;
   private virtualJoyX = 0;
   private virtualJoyY = 0;
@@ -263,6 +269,7 @@ export class TerrainSceneController {
       editorSettings?: EditorBrushSettings;
       appMode?: AppScreenMode;
       gameState?: GameState;
+      cameraMode?: 'third_person' | 'isometric_25d';
       onGamePlayerStep?: (
         nextX: number,
         nextY: number,
@@ -291,6 +298,7 @@ export class TerrainSceneController {
     this.currentTextureTable = options?.textureTable;
     this.currentShowGrid = options?.showGrid ?? false;
     this.currentWireframe = options?.wireframe ?? false;
+    this.currentCameraMode = options?.cameraMode ?? 'third_person';
     this.appMode = options?.appMode ?? 'title';
     this.gameStateSnapshot = options?.gameState ?? null;
 
@@ -348,6 +356,21 @@ export class TerrainSceneController {
     this.battleArenaLayer = new BattleArenaLayer(this.modelRegistry);
     this.scene.add(this.battleArenaLayer.group);
 
+    // Battle dome: dark opaque hemisphere that hides the world during battle
+    this.fadeMaterial = new THREE.MeshBasicMaterial({
+      color: '#05070a',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.BackSide, // render from inside so the player is enclosed
+    });
+    const domeGeo = new THREE.SphereGeometry(4200, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2);
+    this.battleDome = new THREE.Mesh(domeGeo, this.fadeMaterial);
+    this.battleDome.position.set(0, 0, 2100); // dome base at ground level, top above
+    this.battleDome.visible = false;
+    this.scene.add(this.battleDome);
+
     this.camera = new THREE.PerspectiveCamera(45, width / height, 20, 26000);
     this.camera.up.set(0, 0, 1);
     this.updateCameraTransform();
@@ -374,8 +397,13 @@ export class TerrainSceneController {
       this.onModelsSnapshot?.(snapshot);
       this.refreshPlacedPropsFromRegistry();
       this.gameWorldLayer.rebuildMapProps();
-      if (this.isBattleActive && this.battleArenaData && this.gameStateSnapshot?.battle) {
-        this.battleArenaLayer.setupArenaScene(this.battleArenaData, this.gameStateSnapshot.battle);
+      if (this.isBattleActive && this.gameStateSnapshot?.battle) {
+        this.battleArenaLayer.setupBattleOnWorld(
+          this.currentMap,
+          this.gameStateSnapshot.battle,
+          this.gameStateSnapshot.player.worldX,
+          this.gameStateSnapshot.player.worldY
+        );
       }
       if (this.currentExtras) {
         this.rebuildOverlay();
@@ -510,29 +538,15 @@ export class TerrainSceneController {
       if (!this.isBattleActive) {
         this.isBattleActive = true;
         this.lastSelectedBattleUnitId = state.battle.selectedUnitId;
-        this.battleArenaData = buildBattleArenaSceneData(state.battle);
-        this.gameWorldLayer.group.visible = false;
+        // Project the tactical grid on top of the current world terrain at the player's position
+        this.battleArenaLayer.setupBattleOnWorld(
+          this.currentMap,
+          state.battle,
+          state.player.worldX,
+          state.player.worldY
+        );
         this.battleArenaLayer.group.visible = true;
-        this.setMap(this.battleArenaData.terrain, {
-          showGrid: false,
-          wireframe: false,
-          textureTable: this.currentTextureTable,
-          extras: null,
-          frameCamera: false,
-        });
-        this.battleArenaLayer.setupArenaScene(this.battleArenaData, state.battle);
-        // Start slightly wider & higher for smooth cinematic battle entry swoop
-        this.targetX = 0;
-        this.targetY = -20;
-        this.cameraDistance = 1380;
-        this.cameraPitchDeg = 50;
-        this.cameraYawDeg = -32;
-        this.desiredTargetX = 0;
-        this.desiredTargetY = -20;
-        this.desiredCameraDistance = 1140;
-        this.desiredCameraPitchDeg = 42;
-        this.desiredCameraYawDeg = -20;
-        this.updateCameraTransform();
+        // Camera is positioned by enterBattleMode (fade-in dome handles the transition)
       } else {
         this.battleArenaLayer.syncBattleState(state.battle);
         if (state.battle.selectedUnitId !== this.lastSelectedBattleUnitId) {
@@ -554,7 +568,6 @@ export class TerrainSceneController {
       this.cameraShakeAmount = 0;
       this.battleArenaLayer.clearArenaMeshes();
       this.battleArenaLayer.group.visible = false;
-      this.battleArenaData = null;
       this.cameraYawDeg = 0;
       this.desiredCameraYawDeg = 0;
       this.onBattleProjectedMarkers?.([]);
@@ -664,6 +677,40 @@ export class TerrainSceneController {
       this.cachedCliffTexArray = null;
       this.cachedCliffTexKey = '';
     }
+  }
+
+  /**
+   * Enters battle mode over the current world terrain. A dark opaque dome
+   * fades in around the player's position, and the tactical grid is projected
+   * on top of the existing terrain at real terrain heights.
+   */
+  public enterBattleMode(playerWorldX: number, playerWorldY: number): void {
+    this.isBattleActive = true;
+    this.fadeTargetAlpha = 1;
+
+    if (this.battleDome && this.fadeMaterial) {
+      this.battleDome.position.set(playerWorldX, playerWorldY, 0);
+      this.battleDome.visible = true;
+    }
+
+    // Position the battle camera at the player location, looking down at the arena
+    this.desiredTargetX = playerWorldX;
+    this.desiredTargetY = playerWorldY;
+    this.desiredCameraDistance = 1500;
+    this.desiredCameraPitchDeg = 55;
+    this.desiredCameraYawDeg = 0;
+    this.updateCameraTransform();
+
+    this.requestRender();
+  }
+
+  /**
+   * Exits battle mode. The dome fades out and the world returns to exploration.
+   */
+  public exitBattleMode(): void {
+    this.isBattleActive = false;
+    this.fadeTargetAlpha = 0;
+    this.requestRender();
   }
 
   private async buildTerrainMeshes(preserveCachedTextures: boolean): Promise<void> {
@@ -1226,6 +1273,13 @@ export class TerrainSceneController {
     this.requestRender();
   }
 
+  public setCameraMode(mode: 'third_person' | 'isometric_25d'): void {
+    this.currentCameraMode = mode;
+    this.syncDesiredCameraToCurrent();
+    this.updateCameraTransform();
+    this.requestRender();
+  }
+
   public frameCameraToBounds(bounds?: W3ICameraBounds | null): void {
     if (bounds && Number.isFinite(bounds.minX) && Number.isFinite(bounds.maxX)) {
       this.targetX = (bounds.minX + bounds.maxX) * 0.5;
@@ -1392,6 +1446,22 @@ export class TerrainSceneController {
         this.waterResult.material.uniforms.uTime.value = timeSec;
       }
 
+      // Update battle dome fade (smooth phase in/out)
+      if (this.fadeMaterial && this.battleDome) {
+        const diff = this.fadeTargetAlpha - this.fadeAlpha;
+        if (Math.abs(diff) > 0.001) {
+          this.fadeAlpha += diff * Math.min(1, this.fadeSpeed * dt);
+          this.fadeMaterial.opacity = this.fadeAlpha;
+          this.battleDome.visible = this.fadeAlpha > 0.01;
+        } else {
+          this.fadeAlpha = this.fadeTargetAlpha;
+          this.fadeMaterial.opacity = this.fadeAlpha;
+          if (!this.isBattleActive && this.fadeAlpha <= 0.01) {
+            this.battleDome.visible = false;
+          }
+        }
+      }
+
       this.renderer.render(this.scene, this.camera);
 
       this.framesSinceStats++;
@@ -1424,7 +1494,8 @@ export class TerrainSceneController {
 
       const done = () => {
         this.renderBusy = false;
-        if (this.renderDirty || hasInputHeld || keepSteppingGame || hasAnimatedWater) {
+        const fadeActive = this.fadeAlpha > 0.01 && this.fadeAlpha < 0.99;
+        if (this.renderDirty || hasInputHeld || keepSteppingGame || hasAnimatedWater || fadeActive) {
           this.requestRender();
         }
       };
@@ -1440,6 +1511,10 @@ export class TerrainSceneController {
   private stepPlayingMode(dt: number, timeSec: number): boolean {
     const state = this.gameStateSnapshot;
     if (!state) return false;
+
+    if (this.isBattleActive && !state.battle) {
+      this.exitBattleMode();
+    }
 
     if (this.isBattleActive && state.battle) {
       const anim = this.battleArenaLayer.stepAnimation(dt, timeSec);
@@ -1539,14 +1614,27 @@ export class TerrainSceneController {
     // Exponential damping camera follow + subtle look-ahead along facing direction
     const lookAheadX = Math.cos(state.player.facingRad) * 34;
     const lookAheadY = Math.sin(state.player.facingRad) * 24;
-    const desiredX = state.player.worldX + lookAheadX;
-    const desiredY = state.player.worldY + 40 + lookAheadY;
+    let desiredX = state.player.worldX + lookAheadX;
+    let desiredY = state.player.worldY + 40 + lookAheadY;
+    let camDistance = this.playZoomDistance;
+    let camPitch = 46;
+    let camYaw = 0;
+
+    if (this.currentCameraMode === 'isometric_25d') {
+      // Octopath Traveler style: fixed high angle, limited yaw, closer distance
+      desiredX = state.player.worldX;
+      desiredY = state.player.worldY + 20;
+      camDistance = 950;
+      camPitch = 35;
+      camYaw = 45;
+    }
+
     const dampFactor = 1 - Math.exp(-8.5 * dt);
     this.targetX += (desiredX - this.targetX) * dampFactor;
     this.targetY += (desiredY - this.targetY) * dampFactor;
-    this.cameraDistance += (this.playZoomDistance - this.cameraDistance) * dampFactor;
-    this.cameraPitchDeg += (46 - this.cameraPitchDeg) * dampFactor;
-    this.cameraYawDeg += (0 - this.cameraYawDeg) * dampFactor;
+    this.cameraDistance += (camDistance - this.cameraDistance) * dampFactor;
+    this.cameraPitchDeg += (camPitch - this.cameraPitchDeg) * dampFactor;
+    this.cameraYawDeg += (camYaw - this.cameraYawDeg) * dampFactor;
     this.updateCameraTransform();
 
     const camDiff =

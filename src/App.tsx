@@ -412,6 +412,9 @@ export default function App() {
   const [wireframe, setWireframe] = useState(false);
   const [showMarkers, setShowMarkers] = useState(true);
   const [showPathability, setShowPathability] = useState(false);
+  const [cameraMode, setCameraMode] = useState<'third_person' | 'isometric_25d'>(
+    'third_person'
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const editorMapDataRef = useRef<TerrainMapData>(editorMapData);
@@ -479,6 +482,12 @@ export default function App() {
 
     if (prevInBattle !== nextInBattle && appModeRef.current === 'playing') {
       triggerScreenTransition('battle');
+      if (nextInBattle) {
+        const p = next.player;
+        void controllerRef.current?.enterBattleMode(p.worldX, p.worldY);
+      } else {
+        void controllerRef.current?.exitBattleMode();
+      }
     } else if (prevMapId !== next.player.mapId && appModeRef.current !== 'editor') {
       triggerScreenTransition('warp');
     }
@@ -671,6 +680,7 @@ export default function App() {
     const controller = new TerrainSceneController(mount, initialTerrain, {
       showGrid,
       wireframe,
+      cameraMode,
       textureTable,
       extras: importedExtras,
       overlayOptions: {
@@ -909,6 +919,10 @@ export default function App() {
       setHoverInfo(null);
     }
   }, [editorSettings]);
+
+  useEffect(() => {
+    void controllerRef.current?.setCameraMode(cameraMode);
+  }, [cameraMode]);
 
   const handleStartAdventure = useCallback(() => {
     if (document.activeElement instanceof HTMLElement) {
@@ -1468,6 +1482,8 @@ export default function App() {
             open={menuOpen}
             initialTab={menuInitialTab}
             gameState={gameState}
+            cameraMode={cameraMode}
+            onSetCameraMode={setCameraMode}
             onClose={() => setMenuOpen(false)}
             onUsePotionOnParty={(idx) =>
               commitGameState(usePotionOutOfBattle(gameStateRef.current, idx))
