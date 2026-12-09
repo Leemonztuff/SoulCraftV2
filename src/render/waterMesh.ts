@@ -216,7 +216,9 @@ export function createInstancedWaterMeshChunked(
       // for world position, so no per-chunk translation is needed here.
       const mesh = new THREE.InstancedMesh(chunkGeo, material, Math.max(1, batch.tileCount));
       mesh.count = batch.tileCount;
-      mesh.frustumCulled = true;
+      // Disable frustum culling for battle chunks: they are small (max 49 tiles) and
+      // without a boundingSphere defined, Three.js cannot cull correctly and drops tiles.
+      mesh.frustumCulled = false;
       mesh.renderOrder = 2;
       mesh.position.set(0, 0, 0);
       mesh.updateMatrixWorld();
