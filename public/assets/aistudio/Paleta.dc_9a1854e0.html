@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Paleta</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@400;500;600;700&amp;family=Silkscreen:wght@400;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="position: relative; width: 1600px; height: 1200px; overflow: hidden; box-sizing: border-box; padding: 40px 80px 0 80px; font-family: 'Pixelify Sans', sans-serif; color: #f1e6c8; background: linear-gradient(#1b1226, #14111c 30%, #0b090e)">
+
+  <div style="font-family: 'Silkscreen', sans-serif; font-size: 14px; letter-spacing: 2px; color: #e8b84a">03 · PALETA</div>
+  <div style="margin-top: 10px; font-size: 28px; font-weight: 600; line-height: 1.2">64 casillas, 10 familias y una regla: nunca negro puro.</div>
+
+  <div style="margin-top: 20px; font-family: 'Silkscreen', sans-serif; font-size: 12px; letter-spacing: 1px; color: #a79ba7">TU PALETA ORIGINAL · 4 × 16</div>
+  <div style="margin-top: 10px; display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); box-shadow: 0 0 0 4px #0b090e">
+    <sc-for list="{{grid}}" as="g" hint-placeholder-count="64">
+      <div style="height: 56px; box-sizing: border-box; padding: 6px 0 0 6px; background: {{g.hex}}; color: {{g.fg}}; font-family: 'Silkscreen', sans-serif; font-size: 11px">{{g.hex}}</div>
+    </sc-for>
+  </div>
+  <div style="margin-top: 12px; font-size: 16px; color: #a79ba7">63 colores únicos: el negro puro aparece dos veces. Más abajo, los mismos colores ordenados por rol.</div>
+
+  <div style="margin-top: 22px; display: flex; gap: 40px">
+    <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 18px">
+      <sc-for list="{{colA}}" as="f" hint-placeholder-count="5">
+        <div>
+          <div style="display: flex; align-items: baseline; gap: 14px">
+            <div style="font-size: 20px; font-weight: 600">{{f.name}}</div>
+            <div style="font-size: 15px; color: #a79ba7">{{f.role}}</div>
+          </div>
+          <div style="margin-top: 8px; display: flex; box-shadow: 0 0 0 3px #0b090e">
+            <sc-for list="{{f.chips}}" as="c" hint-placeholder-count="6">
+              <div style="flex: 1; min-width: 0; height: 40px; box-sizing: border-box; padding: 6px 0 0 5px; background: {{c.hex}}; color: {{c.fg}}; font-family: 'Silkscreen', sans-serif; font-size: 11px">{{c.hex}}</div>
+            </sc-for>
+          </div>
+        </div>
+      </sc-for>
+    </div>
+    <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 18px">
+      <sc-for list="{{colB}}" as="f" hint-placeholder-count="5">
+        <div>
+          <div style="display: flex; align-items: baseline; gap: 14px">
+            <div style="font-size: 20px; font-weight: 600">{{f.name}}</div>
+            <div style="font-size: 15px; color: #a79ba7">{{f.role}}</div>
+          </div>
+          <div style="margin-top: 8px; display: flex; box-shadow: 0 0 0 3px #0b090e">
+            <sc-for list="{{f.chips}}" as="c" hint-placeholder-count="6">
+              <div style="flex: 1; min-width: 0; height: 40px; box-sizing: border-box; padding: 6px 0 0 5px; background: {{c.hex}}; color: {{c.fg}}; font-family: 'Silkscreen', sans-serif; font-size: 11px">{{c.hex}}</div>
+            </sc-for>
+          </div>
+        </div>
+      </sc-for>
+    </div>
+  </div>
+
+  <div style="margin-top: 22px; font-family: 'Silkscreen', sans-serif; font-size: 12px; letter-spacing: 1px; color: #a79ba7">PROPORCIÓN EN PANTALLA</div>
+  <div style="margin-top: 8px; display: flex; box-shadow: 0 0 0 3px #0b090e">
+    <sc-for list="{{mix}}" as="m" hint-placeholder-count="4">
+      <div style="flex: {{m.pct}} 1 0; min-width: 0; height: 30px; box-sizing: border-box; padding: 5px 0 0 8px; background: {{m.hex}}; color: {{m.fg}}; font-family: 'Silkscreen', sans-serif; font-size: 11px; white-space: nowrap; overflow: hidden">{{m.pct}}%</div>
+    </sc-for>
+  </div>
+  <div style="margin-top: 6px; display: flex">
+    <sc-for list="{{mix}}" as="m" hint-placeholder-count="4">
+      <div style="flex: {{m.pct}} 1 0; min-width: 0; font-size: 14px; color: #a79ba7; padding-right: 8px">{{m.label}}</div>
+    </sc-for>
+  </div>
+
+  <div style="margin-top: 18px; display: flex; gap: 14px">
+    <sc-for list="{{pairs}}" as="p" hint-placeholder-count="6">
+      <div style="flex: 1; min-width: 0; height: 58px; box-sizing: border-box; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; background: {{p.bg}}; color: {{p.fg}}; box-shadow: 0 0 0 3px #0b090e">
+        <div style="font-size: 24px; font-weight: 700">Aa</div>
+        <div style="text-align: right">
+          <div style="font-family: 'Silkscreen', sans-serif; font-size: 12px">{{p.ratio}}:1</div>
+          <div style="font-size: 13px">{{p.name}}</div>
+        </div>
+      </div>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1600,"height":1200}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const lum = (h) => {
+      const v = h.replace('#', '');
+      const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16) / 255);
+      const f = (c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const ratio = (a, b) => {
+      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    const fg = (bg) => (ratio('#14111c', bg) >= ratio('#fff9ef', bg) ? '#14111c' : '#fff9ef');
+
+    const original = [
+      '#14111c','#2a1f2d','#8a6a3b','#e8b84a','#f1e6c8','#5fe4d3','#9b6bff','#c2234b','#ff8eb9','#000000','#0b090e','#3d3242','#6b5c6f','#a79ba7','#fff9ef','#3b2b1b',
+      '#5c4227','#a67f46','#f4d072','#fcecb8','#6f3a1b','#7a4f2d','#490b18','#6e0c25','#911934','#e33e66','#f06060','#ffb3cf','#ffd6e4','#ffecf2','#24123a','#3c1c6f',
+      '#5d329e','#7f4ad6','#b791ff','#d1befe','#f3effe','#6c3b8a','#1b2b2b','#123f3c','#1f6c66','#32a89c','#85e9dd','#b7f4ed','#d8fbf7','#2d8b56','#10150e','#2a3c24',
+      '#4c5c37','#7a8a3f','#443321','#2f3640','#4c5564','#6b778d','#c2a77c','#9e7d5a','#fe0000','#ffaa01','#00e739','#0077ff','#9000ff','#fed700','#ffffff','#000000'
+    ];
+    const grid = original.map((hex) => ({ hex, fg: fg(hex) }));
+
+    const fam = (name, role, hexes) => ({ name, role, chips: hexes.map((hex) => ({ hex, fg: fg(hex) })) });
+    const colA = [
+      fam('Noche', 'Fondos, marcos y sombras. Nunca negro puro.', ['#0b090e','#14111c','#24123a','#2a1f2d','#3d3242','#6b5c6f','#a79ba7']),
+      fam('Violeta Alma', 'Marca, magia, selección y Tormenta.', ['#3c1c6f','#5d329e','#6c3b8a','#7f4ad6','#9b6bff','#b791ff','#d1befe','#f3effe']),
+      fam('Hueso y Porcelana', 'Texto, piel de las muñecas, papel.', ['#c2a77c','#f1e6c8','#fff9ef']),
+      fam('Ámbar Vela', 'Luz cálida, oro y acentos. El corazón cozy.', ['#8a6a3b','#a67f46','#e8b84a','#f4d072','#fcecb8']),
+      fam('Madera y Cuero', 'Taller, muebles, cartón, Piedra cálida.', ['#3b2b1b','#443321','#5c4227','#6f3a1b','#7a4f2d','#9e7d5a'])
+    ];
+    const colB = [
+      fam('Hilo Rojo', 'Hilo, cera, Brasa e Hilo. Peligro suave.', ['#490b18','#6e0c25','#911934','#c2234b','#e33e66','#f06060','#ff8eb9','#ffb3cf','#ffd6e4','#ffecf2']),
+      fam('Bruma Turquesa', 'Almas, magia limpia, Marea y Escarcha.', ['#1b2b2b','#123f3c','#1f6c66','#32a89c','#5fe4d3','#85e9dd','#b7f4ed','#d8fbf7']),
+      fam('Musgo', 'Naturaleza, tumbas floridas, Raíz.', ['#10150e','#2a3c24','#4c5c37','#7a8a3f','#2d8b56']),
+      fam('Acero Azulado', 'Metal, lluvia, puerto.', ['#2f3640','#4c5564','#6b778d']),
+      fam('Señales y reservados', 'Solo interfaz y depuración. Jamás en el mundo.', ['#fe0000','#ffaa01','#fed700','#00e739','#0077ff','#9000ff','#000000','#ffffff'])
+    ];
+
+    const mixRaw = [
+      { pct: 60, hex: '#24123a', label: 'Noche y Violeta: la penumbra que abraza' },
+      { pct: 20, hex: '#a67f46', label: 'Ámbar y Madera: calor' },
+      { pct: 12, hex: '#f1e6c8', label: 'Hueso: lectura y porcelana' },
+      { pct: 8, hex: '#c2234b', label: 'Hilo y Bruma: acentos' }
+    ];
+    const mix = mixRaw.map((m) => ({ ...m, fg: fg(m.hex) }));
+
+    const pr = (name, f, b) => ({ name, fg: f, bg: b, ratio: ratio(f, b).toFixed(1) });
+    const pairs = [
+      pr('Hueso sobre Noche', '#f1e6c8', '#14111c'),
+      pr('Ámbar sobre Noche', '#e8b84a', '#14111c'),
+      pr('Niebla sobre Noche', '#a79ba7', '#14111c'),
+      pr('Hueso sobre Hilo', '#f1e6c8', '#c2234b'),
+      pr('Hueso sobre Violeta', '#f1e6c8', '#5d329e'),
+      pr('Noche sobre Ámbar', '#14111c', '#e8b84a')
+    ];
+    return { grid, colA, colB, mix, pairs };
+  }
+}
+</script>
+</body>
+</html>

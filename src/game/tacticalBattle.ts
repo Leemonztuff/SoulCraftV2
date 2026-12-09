@@ -212,7 +212,7 @@ export function canUnitAttackUnit(
   defender: Pick<TacticalUnit, 'team' | 'isRuler' | 'hp'>
 ): boolean {
   if (defender.hp <= 0 || defender.team === attacker.team) return false;
-  // Monsters cannot attack a Ruler; Rulers can attack another Ruler and Monsters
+  // Rule: Souldolls cannot attack a Ruler; Rulers can attack another Ruler and Souldolls
   if (!attacker.isRuler && defender.isRuler) return false;
   return true;
 }
@@ -222,12 +222,12 @@ export function canUnitAttackOrb(
   orb: Pick<TacticalOrb, 'team' | 'hp'>
 ): boolean {
   if (orb.hp <= 0 || orb.team === attacker.team) return false;
-  // Rulers can only attack another Ruler and Monsters (not Orbs)
+  // Rulers can only attack another Ruler and Souldolls (not Orbs / Soulpots)
   if (attacker.isRuler) return false;
   return true;
 }
 
-export function hasRemainingMonsters(
+export function hasRemainingSouldolls(
   battle: Pick<BattleState, 'units' | 'orbs' | 'reservePartyUids' | 'enemyReserve'>,
   team: 'player' | 'enemy'
 ): boolean {
@@ -241,9 +241,9 @@ export function getUnescortedRulerBonus(
   defender: Pick<TacticalUnit, 'team' | 'isRuler'>
 ): number {
   if (!defender.isRuler) return 1.0;
-  if (hasRemainingMonsters(battle, defender.team)) return 1.0;
+  if (hasRemainingSouldolls(battle, defender.team)) return 1.0;
   const opposingTeam = defender.team === 'player' ? 'enemy' : 'player';
-  return hasRemainingMonsters(battle, opposingTeam) ? 1.35 : 1.5;
+  return hasRemainingSouldolls(battle, opposingTeam) ? 1.35 : 1.5;
 }
 
 export function getValidAttackTargets(
@@ -391,7 +391,7 @@ export function createRivalTacticalBattle(state: GameState): BattleState {
     turnCount: 1,
     logs: [
       tLog('Duelo Táctico contra Rival Espejo: ¡derrota al Ruler rival (Jaque) o rompe su escolta!', 'system'),
-      tLog('Regla: el Ruler ataca a otro Ruler y monstruos; sin monstruos el Ruler recibe +35% daño.', 'player'),
+      tLog('Regla: el Ruler ataca a otro Ruler y souldolls; sin souldolls el Ruler recibe +35% daño.', 'player'),
     ],
     pendingDrops: { gold: 80, xp: 35, seeds: { semilla_brote: 1 }, solutions: { sol_vital: 1 }, rebornSeeds: [] },
     rebornDuringBattle: [],
@@ -460,7 +460,7 @@ export function createWildTacticalBattle(
     hasActed: false,
   };
 
-  // Wild alpha leader is a wild monster (not a human Ruler) so player monsters can battle it
+  // Wild alpha leader is a wild souldoll (not a human Ruler) so player souldolls can battle it
   const wildAlphaUnit: TacticalUnit = {
     ...creatureToTacticalUnit(leaderMon, 'enemy', 3, 0, 'S', 'enemy_alpha'),
     isRuler: false,
@@ -506,7 +506,7 @@ export function createWildTacticalBattle(
     turnCount: 1,
     logs: [
       tLog(`¡Emboscada en Hierba Alta! ${leaderMon.nickname} (Nv.${alphaLevel}) y ${flankMon.nickname} (Nv.${flankLevel}).`, 'system'),
-      tLog('Protege a tus monstruos: si te quedas sin escuadrón ni reservas, el Ruler debe retirarse.', 'capture'),
+      tLog('Protege a tus souldolls: si te quedas sin escuadrón ni reservas, el Ruler debe retirarse.', 'capture'),
     ],
     pendingDrops: drops,
     rebornDuringBattle: [],
@@ -568,11 +568,11 @@ function checkBattleResolution(battle: BattleState, logs: BattleLogEntry[]): Bat
       logs.push(tLog('¡Victoria táctica! Derrotaste a la manada salvaje.', 'system'));
       return { ...battle, phase: 'victory', actionMode: 'idle', logs: logs.slice(-6) };
     }
-    // Wild monsters cannot attack a Ruler: if the player loses all monsters/orbs/reserves, force tactical retreat (defeat)
-    if (!hasRemainingMonsters(battle, 'player')) {
+    // Wild souldolls cannot attack a Ruler: if the player loses all souldolls/orbs/reserves, force tactical retreat (defeat)
+    if (!hasRemainingSouldolls(battle, 'player')) {
       logs.push(
         tLog(
-          'Te quedaste sin monstruos ni reservas para contener a la manada. Retirada táctica a Pueblo Brisa...',
+          'Te quedaste sin souldolls ni reservas para contener a la manada. Retirada táctica a Pueblo Brisa...',
           'enemy'
         )
       );
@@ -706,7 +706,7 @@ export function summonOrbOnTile(state: GameState, targetX: number, targetY: numb
       battle: {
         ...battle,
         actionMode: 'idle',
-        logs: [...battle.logs, tLog('Máximo 3 monstruos/orbes activos por bando en el tablero.', 'system')].slice(-6),
+        logs: [...battle.logs, tLog('Máximo 3 souldolls/orbes activos por bando en el tablero.', 'system')].slice(-6),
       },
     };
   }
@@ -781,7 +781,7 @@ export function attackWithTacticalUnit(
   const logs = [...battle.logs];
   const newFacing = getFacingToward(attacker.x, attacker.y, targetX, targetY);
 
-  // Check lifespan consumption for player monster
+  // Check lifespan consumption for player souldoll
   const savesLifespan = attacker.temperament === 'Cauto' && battle.turnCount % 2 === 0;
   const nextLifespan = attacker.isRuler
     ? attacker.lifespan

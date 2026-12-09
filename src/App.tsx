@@ -648,7 +648,7 @@ export default function App() {
           if (enemyAtTile && !selectedUnit.isRuler && enemyAtTile.isRuler) {
             commitGameState({
               ...cur,
-              toastMessage: 'Los monstruos no pueden atacar a un Ruler.',
+              toastMessage: 'Los souldolls no pueden atacar a un Ruler.',
             });
             return;
           }

@@ -393,7 +393,7 @@ export const IncubatorModal: React.FC<IncubatorModalProps> = ({
                     <div className="space-y-2">
                       {gameState.party.length >= 6 && (
                         <p className="text-xs text-rose-300">
-                          Equipo lleno (6/6). Haz renacer un monstruo en la pestaña "Renacer en Semilla".
+                          Equipo lleno (6/6). Haz renacer un souldoll en la pestaña "Renacer en Semilla".
                         </p>
                       )}
                       <button
@@ -426,13 +426,13 @@ export const IncubatorModal: React.FC<IncubatorModalProps> = ({
             /* Rebirth Mode */
             <div className="space-y-4">
               <p className="text-xs sm:text-sm text-slate-300">
-                Al hacer renacer a un monstruo, su esencia se cristaliza en una{' '}
+                Al hacer renacer a un souldoll, su esencia se cristaliza en una{' '}
                 <strong className="text-emerald-300">Semilla Renacida</strong> con bonificadores heredados de su nivel y generación.
               </p>
 
               {gameState.party.length === 0 ? (
                 <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-6 text-center text-xs text-slate-400">
-                  No tienes monstruos activos en el equipo. Incuba una semilla primero.
+                  No tienes souldolls activos en el equipo. Incuba una semilla primero.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -2,29 +2,82 @@
 
 @layer base {
   body {
-    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    font-family: 'Pixelify Sans', system-ui, -apple-system, sans-serif;
+    color: #f1e6c8;
+    background: linear-gradient(#1b1226, #14111c 30%, #0b090e);
     overscroll-behavior: none;
     touch-action: manipulation;
   }
 
   h1, h2, h3, .font-display {
-    font-family: 'Outfit', system-ui, -apple-system, sans-serif;
+    font-family: 'Pixelify Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  .font-silk {
+    font-family: 'Silkscreen', monospace;
+  }
+
+  .font-jacquard {
+    font-family: 'Jacquard 24', serif;
+  }
+
+  .font-lore {
+    font-family: 'IM Fell English', serif;
+    font-style: italic;
   }
 
   .font-mono, .tabular-nums {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-family: 'Silkscreen', monospace;
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Soulcraft UI Kit Panel Border Frame */
+  .soul-panel {
+    background: #14111c;
+    border: 4px solid #a67f46;
+    box-shadow: 0 0 0 4px #0b090e, inset 0 0 0 2px #5c4227;
+  }
+
+  .soul-button-primary {
+    background: #c2234b;
+    border: 4px solid #490b18;
+    box-shadow: inset 4px 4px 0 #e33e66, inset -4px -4px 0 #911934, 0 4px 0 0 #0b090e;
+    color: #fff9ef;
+    font-family: 'Silkscreen', monospace;
+    font-size: 14px;
+    letter-spacing: 1px;
+    cursor: pointer;
+    transition: transform 90ms ease, box-shadow 90ms ease;
+  }
+  .soul-button-primary:hover {
+    transform: translateY(-2px);
+    box-shadow: inset 4px 4px 0 #e33e66, inset -4px -4px 0 #911934, 0 6px 0 0 #0b090e, 0 0 18px 2px rgba(194, 35, 75, 0.45);
+  }
+  .soul-button-primary:active {
+    transform: translateY(2px);
+    box-shadow: inset 3px 3px 0 #911934, inset -3px -3px 0 #c2234b, 0 2px 0 0 #0b090e;
+  }
+
+  .soul-button-secondary {
+    background: #5d329e;
+    border: 4px solid #24123a;
+    box-shadow: inset 4px 4px 0 #7f4ad6, inset -4px -4px 0 #3c1c6f, 0 4px 0 0 #0b090e;
+    color: #fff9ef;
+    font-family: 'Silkscreen', monospace;
+    font-size: 14px;
+    letter-spacing: 1px;
+    cursor: pointer;
   }
 }
 
-@keyframes pokeball-wobble {
+@keyframes soulpot-wobble {
   0%, 100% { transform: rotate(0deg) scale(1); }
   25% { transform: rotate(-18deg) scale(1.06); }
   75% { transform: rotate(18deg) scale(1.06); }
 }
 
-.animate-pokeball-wobble {
-  animation: pokeball-wobble 0.55s ease-in-out infinite;
+.animate-soulpot-wobble {
+  animation: soulpot-wobble 0.55s ease-in-out infinite;
 }
 
 @keyframes fade-in-up {
@@ -97,7 +150,7 @@
   .animate-pop-in,
   .animate-float-delta,
   .animate-transition-veil,
-  .animate-pokeball-wobble {
+  .animate-soulpot-wobble {
     animation-duration: 1ms !important;
     animation-iteration-count: 1 !important;
   }

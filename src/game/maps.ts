@@ -436,6 +436,15 @@ export function createRuta1NorteDefinition(): WorldMapDefinition {
       worldY: -1080,
       interactRadius: 175,
     },
+    {
+      id: 'obj_portal_north',
+      kind: 'portal_north',
+      label: 'Entrar a Santuario Bruma (Ruta 2)',
+      mapId: 'ruta_1_norte',
+      worldX: 0,
+      worldY: 1080,
+      interactRadius: 175,
+    },
   ];
 
   return {
@@ -455,11 +464,87 @@ export function createRuta1NorteDefinition(): WorldMapDefinition {
   };
 }
 
-export const GAME_MAP_IDS: MapId[] = ['pueblo_brisa', 'ruta_1_norte'];
+function createSanctuaryBrumaDefinition(): WorldMapDefinition {
+  const map = createTerrainMap(32, 32);
+  map.offsetX = -1024;
+  map.offsetY = -1024;
+  map.groundTextures = ['LavaDirt', 'Blight', 'Rock'];
+
+  for (let i = 0; i < map.vertices.length; i++) {
+    const v = map.vertices[i];
+    const x = (i % map.widthInVertices) - map.widthInVertices / 2;
+    const y = Math.floor(i / map.widthInVertices) - map.heightInVertices / 2;
+    const groundZ = Math.max(0, Math.sin(x * 0.08) * 12 + Math.cos(y * 0.08) * 12);
+    v.groundHeight = Math.round(8192 + groundZ * 4);
+  }
+
+  const tallGrass: TallGrassPatch[] = [
+    { id: 'sanctuary_grass', mapId: 'sanctuary_bruma', minX: -600, maxX: 600, minY: -600, maxY: 600 },
+  ];
+
+  const props: MapPropPlacement[] = [
+    { slotName: 'torre_01', worldX: 0, worldY: 820, rotationDeg: 0, scale: 1.15, player: 1 },
+    { slotName: 'antorcha_01', worldX: -180, worldY: 640, rotationDeg: 0, scale: 1.0 },
+    { slotName: 'antorcha_01', worldX: 180, worldY: 640, rotationDeg: 0, scale: 1.0 },
+    { slotName: 'arbol_otono', worldX: -740, worldY: -420, rotationDeg: 30, scale: 1.2 },
+    { slotName: 'arbol_otono', worldX: 740, worldY: -420, rotationDeg: 120, scale: 1.2 },
+  ];
+
+  const colliders = [
+    { x: 0, y: 820, radius: 80 },
+  ];
+
+  const npcs: NpcPlacement[] = [
+    {
+      id: 'npc_jefe_bruma',
+      name: 'Maestro Ignis',
+      role: 'Guardián del Santuario Bruma',
+      mapId: 'sanctuary_bruma',
+      worldX: 0,
+      worldY: 580,
+      facingRad: -Math.PI / 2,
+      bodyColor: '#b91c1c',
+      accentColor: '#f59e0b',
+      hatColor: '#7f1d1d',
+      interactRadius: 180,
+    },
+  ];
+
+  const interactables: InteractablePlacement[] = [
+    {
+      id: 'obj_portal_south',
+      kind: 'portal_south',
+      label: 'Volver a Ruta 1 Norte',
+      mapId: 'sanctuary_bruma',
+      worldX: 0,
+      worldY: -920,
+      interactRadius: 175,
+    },
+  ];
+
+  return {
+    id: 'sanctuary_bruma',
+    name: 'Santuario Bruma (Ruta 2)',
+    subtitle: 'Templo ancestral y prueba del Maestro Ignis',
+    terrain: map,
+    spawnX: 0,
+    spawnY: -800,
+    spawnFacingRad: Math.PI / 2,
+    npcs,
+    interactables,
+    tallGrass,
+    props,
+    colliders,
+    playableBounds: { minX: -1100, maxX: 1100, minY: -1100, maxY: 1100 },
+  };
+}
+
+export const GAME_MAP_IDS: MapId[] = ['pueblo_brisa', 'ruta_1_norte', 'sanctuary_bruma'];
 
 export const WORLD_MAPS: Record<MapId, WorldMapDefinition> = {
   pueblo_brisa: createPuebloBrisaDefinition(),
   ruta_1_norte: createRuta1NorteDefinition(),
+  sanctuary_bruma: createSanctuaryBrumaDefinition(),
 };
 
 export function cloneTerrainMap(map: TerrainMapData): TerrainMapData {

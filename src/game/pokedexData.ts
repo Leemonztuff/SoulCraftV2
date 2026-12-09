@@ -87,7 +87,7 @@ export const SOLUTIONS_DB: Record<SolutionItemId, SolutionDef> = {
     id: 'sol_vital',
     name: 'Solución Vital',
     effectLabel: '+4 PS · +3 Ciclo Vital',
-    description: 'Refuerza la vitalidad celular y extiende la vida útil del monstruo.',
+    description: 'Refuerza la vitalidad celular y extiende la vida útil del souldoll.',
     color: '#10b981',
     hpBonus: 4,
     attackBonus: 0,
@@ -236,7 +236,7 @@ export const MOVES_DB: Record<string, MoveDef> = {
     maxPp: 99,
     range: 1,
     apCost: 2,
-    description: 'Ataque táctico del Ruler contra otro Ruler o monstruos cercanos.',
+    description: 'Ataque táctico del Ruler contra otro Ruler o souldolls cercanos.',
   },
   golpe_tellurico: {
     id: 'golpe_tellurico',

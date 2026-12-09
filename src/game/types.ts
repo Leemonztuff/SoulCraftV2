@@ -7,7 +7,7 @@ export type AppScreenMode = 'title' | 'playing' | 'paused' | 'editor';
 
 export type ElementType = 'Fuego' | 'Agua' | 'Planta' | 'Normal' | 'Volador' | 'Eléctrico';
 
-export type MapId = 'pueblo_brisa' | 'ruta_1_norte';
+export type MapId = 'pueblo_brisa' | 'ruta_1_norte' | 'sanctuary_bruma';
 
 export type QuestStage =
   | 'talk_guide'
@@ -126,7 +126,7 @@ export interface CreatureInstance {
 }
 
 export interface InventoryState {
-  pokeballs: number;
+  soulpots: number;
   potions: number;
   gold: number;
   seeds: Record<SeedItemId, number>;

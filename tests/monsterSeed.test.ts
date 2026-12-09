@@ -28,7 +28,7 @@ import {
   getAttackAngleInfo,
   getUnescortedRulerBonus,
   getValidAttackTargets,
-  hasRemainingMonsters,
+  hasRemainingSouldolls,
   runEnemyTacticalTurn,
   selectTacticalUnit,
   setTacticalActionMode,
@@ -309,7 +309,7 @@ describe('Monster Seed Mechanics (Tactical Grid, Alchemy, Rebirth)', () => {
     const eRuler = b.units.find((u) => u.team === 'enemy' && u.isRuler)!;
 
     // While monsters remain, unescorted bonus is 1.0
-    expect(hasRemainingMonsters(b, 'enemy')).toBe(true);
+    expect(hasRemainingSouldolls(b, 'enemy')).toBe(true);
     expect(getUnescortedRulerBonus(b, eRuler)).toBe(1.0);
 
     // If enemy loses all monsters while player has monsters -> 1.35x bonus; if both lose all -> 1.5x

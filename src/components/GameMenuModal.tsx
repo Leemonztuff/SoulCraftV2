@@ -150,7 +150,7 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
             <div className="space-y-3">
               {gameState.party.length === 0 ? (
                 <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-6 text-center text-sm text-slate-400">
-                  Aún no tienes monstruos en tu escuadrón. Habla con el Prof. Roble o incuba una semilla en la Incubadora Alquímica.
+                  Aún no tienes souldolls en tu escuadrón. Habla con el Prof. Roble o incuba una semilla en la Incubadora Alquímica.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

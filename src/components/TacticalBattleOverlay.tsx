@@ -25,7 +25,7 @@ import {
   getTileAt,
   getValidAttackTargets,
   getValidSummonTiles,
-  hasRemainingMonsters,
+  hasRemainingSouldolls,
   manhattan,
 } from '../game/tacticalBattle';
 import {
@@ -187,12 +187,12 @@ export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
     if (battle.actionMode === 'attack') {
       if (attackTargetCount > 0) {
         return selectedUnit?.isRuler
-          ? `Haz clic sobre otro Ruler o monstruo en casilla roja (${attackTargetCount} en alcance)`
-          : `Haz clic sobre un monstruo u orbe en casilla roja (${attackTargetCount} en alcance)`;
+          ? `Haz clic sobre otro Ruler o souldoll en casilla roja (${attackTargetCount} en alcance)`
+          : `Haz clic sobre un souldoll u orbe en casilla roja (${attackTargetCount} en alcance)`;
       }
       return selectedUnit?.isRuler
-        ? 'Sin Rulers ni monstruos rivales al alcance (el Ruler no ataca orbes)'
-        : 'Sin monstruos ni orbes rivales al alcance (los monstruos no atacan a un Ruler)';
+        ? 'Sin Rulers ni souldolls rivales al alcance (el Ruler no ataca orbes)'
+        : 'Sin souldolls ni orbes rivales al alcance (los souldolls no atacan a un Ruler)';
     }
     if (battle.actionMode === 'summon') {
       return summonTileCount > 0
@@ -351,8 +351,8 @@ export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
                 : battle.phase === 'victory'
                   ? 'Victoria Táctica'
                   : battle.phase === 'defeat'
-                    ? battle.kind === 'wild' && !hasRemainingMonsters(battle, 'player')
-                      ? 'Sin Monstruos'
+                    ? battle.kind === 'wild' && !hasRemainingSouldolls(battle, 'player')
+                      ? 'Sin Souldolls'
                       : 'Ruler Derrotado'
                     : 'Tu Turno'}
             </span>
@@ -418,15 +418,15 @@ export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
               <div className="font-display font-bold text-xl text-amber-300">
                 {battle.phase === 'victory'
                   ? '¡Victoria en el Escenario 3D!'
-                  : battle.kind === 'wild' && !hasRemainingMonsters(battle, 'player')
-                    ? 'Sin Monstruos Activos'
+                  : battle.kind === 'wild' && !hasRemainingSouldolls(battle, 'player')
+                    ? 'Sin Souldolls Activos'
                     : 'Ruler Derrotado'}
               </div>
               <p className="text-xs text-slate-400 mt-1">
                 {battle.phase === 'victory'
                   ? 'El terreno vuelve a la calma tras asegurar el botín táctico.'
-                  : battle.kind === 'wild' && !hasRemainingMonsters(battle, 'player')
-                    ? 'Sin monstruos ni reservas para contener la manada, tu Ruler se retira a Pueblo Brisa.'
+                  : battle.kind === 'wild' && !hasRemainingSouldolls(battle, 'player')
+                    ? 'Sin souldolls ni reservas para contener la manada, tu Ruler se retira a Pueblo Brisa.'
                     : 'Tus unidades se retiran para recuperarse en Pueblo Brisa.'}
               </p>
             </div>
@@ -442,7 +442,7 @@ export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
 
             {battle.rebornDuringBattle.length > 0 && (
               <div className="text-xs text-emerald-300 bg-emerald-950/60 border border-emerald-500/35 rounded-xl p-3">
-                {battle.rebornDuringBattle.length} monstruo(s) cristalizaron en Semillas Heredadas para la Incubadora.
+                {battle.rebornDuringBattle.length} souldoll(s) cristalizaron en Semillas Heredadas para la Incubadora.
               </div>
             )}
 
@@ -470,7 +470,7 @@ export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
               <div className="rounded-lg bg-slate-950/90 border border-amber-500/40 px-2.5 py-1 text-amber-300 font-mono shadow-lg">
                 {tileHint}
                 {hoveredAngle && hoveredAngle.zone !== 'front' ? ` · ${hoveredAngle.label}` : ''}
-                {hoveredRulerProtected ? ' · Ruler protegido ante monstruos' : ''}
+                {hoveredRulerProtected ? ' · Ruler protegido ante souldolls' : ''}
               </div>
             )}
             {battle.logs.length > 0 && (

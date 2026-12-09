@@ -47,7 +47,7 @@ export function createInitialGameState(): GameState {
     discoveredMaps: ['pueblo_brisa'],
     party: [],
     inventory: {
-      pokeballs: 0,
+      soulpots: 0,
       potions: 0,
       gold: 100,
       seeds: createEmptySeedsRecord(),
@@ -406,7 +406,7 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
             {
               speaker: 'Rival Espejo',
               role: 'Ruler Desafiante',
-              text: 'Un Ruler sin monstruos no puede invocar en el tablero. Elige tu inicial primero.',
+              text: 'Un Ruler sin souldolls no puede invocar en el tablero. Elige tu inicial primero.',
             },
           ],
           currentIndex: 0,
@@ -433,7 +433,7 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
     }
 
     if (!state.defeatedRival) {
-      const starterName = state.party[0]?.nickname ?? 'tu monstruo';
+      const starterName = state.party[0]?.nickname ?? 'tu souldoll';
       return {
         ...state,
         dialogue: {
@@ -562,7 +562,7 @@ export function collectStarterSupplies(state: GameState): GameState {
     ...state,
     inventory: {
       ...state.inventory,
-      pokeballs: state.inventory.pokeballs + 3,
+      soulpots: state.inventory.soulpots + 3,
       potions: state.inventory.potions + 3,
       gold: state.inventory.gold + 120,
       seeds: {

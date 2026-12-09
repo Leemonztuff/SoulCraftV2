@@ -237,7 +237,7 @@ export function incubateSeed(
     return {
       nextState: state,
       hatched: null,
-      error: 'Tu equipo ya tiene 6 monstruos. Haz renacer en semilla a un veterano para liberar espacio.',
+      error: 'Tu equipo ya tiene 6 souldolls. Haz renacer en semilla a un veterano para liberar espacio.',
     };
   }
 
@@ -357,7 +357,7 @@ export function rebirthCreatureInParty(
     return {
       nextState: state,
       seed: null,
-      error: 'Necesitas otro monstruo o al menos 1 semilla en reserva antes de renacer a tu único compañero.',
+      error: 'Necesitas otro souldoll o al menos 1 semilla en reserva antes de renacer a tu único compañero.',
     };
   }
 
