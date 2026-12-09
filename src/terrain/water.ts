@@ -217,9 +217,9 @@ export function buildWaterInstanceBatch(
       const c2 = count * 2;
       const c4 = count * 4;
 
-      // Relative tileCoords when chunkRect is set
-      tileCoords[c2] = tx - chunkTx;
-      tileCoords[c2 + 1] = ty - chunkTy;
+      // Absolute tile coords (shader uses uMapOffset + tileCoord * TILE_SIZE for world position)
+      tileCoords[c2] = tx;
+      tileCoords[c2 + 1] = ty;
 
       waterCornerHeights[c4] = wzTL;
       waterCornerHeights[c4 + 1] = wzTR;

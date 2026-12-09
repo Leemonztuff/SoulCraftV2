@@ -212,13 +212,13 @@ export function createInstancedWaterMeshChunked(
         new THREE.InstancedBufferAttribute(batch.cornerWaterFlags, 4)
       );
 
-      const chunkOffsetX = map.offsetX + cx * TILE_SIZE;
-      const chunkOffsetY = map.offsetY + cy * TILE_SIZE;
+      // Position the chunk mesh at origin; shader uses uMapOffset + aTileCoord * TILE_SIZE
+      // for world position, so no per-chunk translation is needed here.
       const mesh = new THREE.InstancedMesh(chunkGeo, material, Math.max(1, batch.tileCount));
       mesh.count = batch.tileCount;
       mesh.frustumCulled = true;
       mesh.renderOrder = 2;
-      mesh.position.set(chunkOffsetX, chunkOffsetY, 0);
+      mesh.position.set(0, 0, 0);
       mesh.updateMatrixWorld();
 
       const identity = new THREE.Matrix4();

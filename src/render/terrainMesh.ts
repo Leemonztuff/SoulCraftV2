@@ -260,13 +260,12 @@ export async function createInstancedGroundMeshChunked(
       chunkGeo.setAttribute('aTexVariants', new THREE.InstancedBufferAttribute(batch.texVariants, 4));
       chunkGeo.setAttribute('aCornerEdgeMask', new THREE.InstancedBufferAttribute(batch.cornerEdgeMask, 4));
 
-      // Position the chunk mesh at its world offset so frustum culling works per-chunk
-      const chunkOffsetX = map.offsetX + cx * TILE_SIZE;
-      const chunkOffsetY = map.offsetY + cy * TILE_SIZE;
+      // Position the chunk mesh at origin; shader uses uMapOffset + aTileCoord * TILE_SIZE
+      // for world position, so no per-chunk translation is needed here.
       const mesh = new THREE.InstancedMesh(chunkGeo, material, Math.max(1, batch.tileCount));
       mesh.count = batch.tileCount;
       mesh.frustumCulled = true;
-      mesh.position.set(chunkOffsetX, chunkOffsetY, 0);
+      mesh.position.set(0, 0, 0);
       mesh.updateMatrixWorld();
 
       const identity = new THREE.Matrix4();
