@@ -1,0 +1,1855 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bone,
+  Boxes,
+  Brush,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Download,
+  Eye,
+  FileJson,
+  Gamepad2,
+  Grid3X3,
+  Layers,
+  MapPin,
+  Pause,
+  Play,
+  RotateCcw,
+  Route,
+  Upload,
+  X,
+} from 'lucide-react';
+import { BattleOverlay } from './components/BattleOverlay';
+import { PokeballIcon, PotionIcon, TitleEmblem } from './components/CreatureArt';
+import { DialogueBox } from './components/DialogueBox';
+import { GameMenuModal, MenuTab } from './components/GameMenuModal';
+import { MobileControls } from './components/MobileControls';
+import { StarterSelectionModal } from './components/StarterSelectionModal';
+import { EditorPalette } from './editor/EditorPalette';
+import { ModelSlotsModal } from './editor/ModelSlotsModal';
+import { RiggingStudioModal } from './editor/RiggingStudioModal';
+import { TerrainHistoryManager } from './editor/history';
+import { EditorBrushSettings, EditorToolCategory, PlacedObjectSummary } from './editor/types';
+import {
+  NearbyInteractionTarget,
+  advanceDialogue,
+  chooseStarter,
+  createInitialGameState,
+  executeBattleMove,
+  findNearestInteractable,
+  finishBattle,
+  fleeWildBattle,
+  getQuestObjectiveText,
+  interactWithTarget,
+  resolvePokeballCapture,
+  stepPlayerMovement,
+  throwPokeballInBattle,
+  usePotionInBattle,
+  usePotionOutOfBattle,
+} from './game/engine';
+import {
+  GAME_MAP_IDS,
+  WORLD_MAPS,
+  cloneTerrainMap,
+  syncGameMapFromEditor,
+} from './game/maps';
+import { CREATURE_SPECIES } from './game/pokedexData';
+import { AppScreenMode, GameState, MapId } from './game/types';
+import { ModelRegistrySnapshot } from './models/types';
+import {
+  HoverVertexInfo,
+  TerrainSceneController,
+  TerrainSceneStats,
+} from './render/TerrainScene';
+import { createTerrainMap, getMapDimensionsInTiles } from './terrain/grid';
+import {
+  DEFAULT_TEXTURE_MAPPING_TABLE,
+  TextureMappingTable,
+  parseTextureMappingJson,
+  stringifyTextureMappingTable,
+} from './terrain/textureRegistry';
+import { TerrainMapData, TerrainVertex, ZERO_HEIGHT } from './terrain/types';
+import { writeW3E } from './terrain/w3e';
+import {
+  ImportedMapExtras,
+  MapImportReport,
+  loadMapFromFileBytes,
+  recomputeReportTextureWarnings,
+} from './terrain/w3xLoader';
+
+const SAVE_STORAGE_KEY = 'soulcraft_rpg_vertical_slice_v1';
+
+type EditorMapSource =
+  | { kind: 'game'; mapId: MapId }
+  | { kind: 'demo'; size: 32 | 64 | 128 }
+  | { kind: 'imported'; name: string };
+
+function createDemoTerrainMap(size: 32 | 64 | 128): TerrainMapData {
+  const map = createTerrainMap(size, size, {
+    tileset: 'L',
+    customTileset: 1,
+    groundTextures: ['Ldrt', 'Ldro', 'Ldrg', 'Lrok', 'Lgrs', 'Lgrd'],
+    cliffTextures: ['CLdi', 'CLgr'],
+    defaultGroundTexture: 4,
+  });
+
+  const w = map.widthInVertices;
+  const h = map.heightInVertices;
+  const cx = Math.floor(w / 2);
+  const cy = Math.floor(h / 2);
+
+  for (let vy = 0; vy < h; vy++) {
+    for (let vx = 0; vx < w; vx++) {
+      const v = map.vertices[vy * w + vx];
+      const dx = (vx - cx) / (size * 0.35);
+      const dy = (vy - cy) / (size * 0.35);
+      const dist = Math.hypot(dx, dy);
+
+      const wave =
+        Math.sin(vx * 0.28) * Math.cos(vy * 0.24) * 140 +
+        Math.sin((vx + vy) * 0.14) * 90;
+      v.groundHeight = Math.max(2048, Math.min(14000, Math.round(ZERO_HEIGHT + wave)));
+      v.groundVariation = (vx * 7 + vy * 13) % 16;
+      v.cliffVariation = (vx * 3 + vy * 5) % 4;
+
+      const roadDist = Math.abs(vy - (cy + Math.sin(vx * 0.18) * (size * 0.12)));
+      if (roadDist < 1.8) {
+        v.groundTexture = 0;
+      } else if (roadDist < 3.4) {
+        v.groundTexture = 2;
+      } else if (dist < 0.48) {
+        v.groundTexture = 5;
+      } else if (dist > 1.15) {
+        v.groundTexture = 3;
+      } else if ((vx + vy) % 11 === 0 && roadDist > 5) {
+        v.groundTexture = 1;
+      } else {
+        v.groundTexture = 4;
+      }
+
+      const inPlateau =
+        vx >= cx - 10 && vx <= cx + 10 && vy >= cy + 1 && vy <= cy + 12;
+      if (inPlateau) {
+        v.layerHeight = 3;
+        v.cliffTexture = 1;
+        v.groundTexture = 4;
+      }
+
+      const inUpperTier =
+        vx >= cx - 10 && vx <= cx - 5 && vy >= cy + 4 && vy <= cy + 11;
+      if (inUpperTier) {
+        v.layerHeight = 4;
+        v.cliffTexture = 0;
+        v.groundTexture = 3;
+      }
+
+      const inSheerMesa =
+        vx >= cx - 11 && vx <= cx - 6 && vy >= cy - 8 && vy <= cy - 3;
+      if (inSheerMesa) {
+        v.layerHeight = 4;
+        v.cliffTexture = 0;
+        v.groundTexture = 3;
+      }
+
+      const blightDist = Math.hypot(vx - w * 0.22, vy - h * 0.76);
+      if (blightDist < size * 0.1) {
+        v.isBlight = true;
+      }
+    }
+  }
+
+  for (let vy = cy - 1; vy <= cy + 1; vy++) {
+    for (let vx = cx + 1; vx <= cx + 3; vx++) {
+      if (vx >= 0 && vx < w && vy >= 0 && vy < h) {
+        const v = map.vertices[vy * w + vx];
+        v.layerHeight = vy === cy + 1 ? 3 : 2;
+        v.isRamp = true;
+        v.cliffTexture = 1;
+        v.groundTexture = vx === cx + 2 ? 0 : 2;
+      }
+    }
+  }
+  for (let vy = cy + 2; vy <= cy + 5; vy++) {
+    map.vertices[vy * w + (cx + 2)].groundTexture = 0;
+    map.vertices[vy * w + (cx + 1)].groundTexture = 2;
+    map.vertices[vy * w + (cx + 3)].groundTexture = 2;
+  }
+  for (let vy = cy - 3; vy <= cy - 2; vy++) {
+    map.vertices[vy * w + (cx + 2)].groundTexture = 0;
+    map.vertices[vy * w + (cx + 1)].groundTexture = 2;
+    map.vertices[vy * w + (cx + 3)].groundTexture = 2;
+  }
+
+  for (let vy = cy + 6; vy <= cy + 8; vy++) {
+    for (let vx = cx - 5; vx <= cx - 3; vx++) {
+      if (vx >= 0 && vx < w && vy >= 0 && vy < h) {
+        const v = map.vertices[vy * w + vx];
+        v.layerHeight = vx === cx - 5 ? 4 : 3;
+        v.isRamp = true;
+        v.cliffTexture = 0;
+        v.groundTexture = vy === cy + 7 ? 0 : 2;
+      }
+    }
+  }
+
+  const lakeCx = cx + 9;
+  const lakeCy = cy - 5;
+  for (let vy = 0; vy < h; vy++) {
+    for (let vx = 0; vx < w; vx++) {
+      const dx = (vx - lakeCx) / 4.8;
+      const dy = (vy - lakeCy) / 3.8;
+      const r = Math.hypot(dx, dy);
+      if (r <= 1.32) {
+        const v = map.vertices[vy * w + vx];
+        v.waterHeight = ZERO_HEIGHT;
+        if (r <= 1.15) {
+          v.cliffTexture = 0;
+        }
+        if (r <= 0.56) {
+          v.layerHeight = 0;
+          v.isWater = true;
+          v.groundTexture = 3;
+        } else if (r <= 1.0) {
+          v.layerHeight = 1;
+          v.isWater = true;
+          v.groundTexture = 1;
+          if (r > 0.78) {
+            const shoreRamp = (r - 0.78) / 0.22;
+            v.groundHeight = Math.round(ZERO_HEIGHT - 40 + shoreRamp * 185);
+          } else {
+            v.groundHeight = Math.round(ZERO_HEIGHT - 20 + Math.sin(vx * 0.5 + vy * 0.4) * 35);
+          }
+        }
+      }
+    }
+  }
+
+  const pondCx = cx - 2;
+  const pondCy = cy - 5;
+  for (let vy = 0; vy < h; vy++) {
+    for (let vx = 0; vx < w; vx++) {
+      const dx = (vx - pondCx) / 3.2;
+      const dy = (vy - pondCy) / 2.8;
+      const r = Math.hypot(dx, dy);
+      if (r <= 1.35) {
+        const v = map.vertices[vy * w + vx];
+        v.layerHeight = 2;
+        v.waterHeight = ZERO_HEIGHT;
+        if (r <= 1.1) {
+          v.groundTexture = 1;
+        }
+        const t = Math.max(0, Math.min(1, 1 - r / 1.35));
+        const smoothBowl = t * t * (3 - 2 * t);
+        const origGroundZ = (v.groundHeight - ZERO_HEIGHT) / 4;
+        const bowlGroundZ = origGroundZ + (-146 - origGroundZ) * smoothBowl;
+        v.groundHeight = Math.round(ZERO_HEIGHT + bowlGroundZ * 4);
+        if (r <= 1.05) {
+          v.isWater = true;
+        }
+      }
+    }
+  }
+
+  return map;
+}
+
+function loadSavedGameState(): GameState {
+  if (typeof window !== 'undefined') {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('fresh') === '1') {
+        return createInitialGameState();
+      }
+      const raw = window.localStorage.getItem(SAVE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as GameState;
+        if (parsed && parsed.player && parsed.pokedex && parsed.inventory) {
+          return {
+            ...parsed,
+            dialogue: null,
+            battle: null,
+            starterModalOpen: false,
+            bannerMessage: null,
+            toastMessage: null,
+          };
+        }
+      }
+    } catch {
+      // Ignore invalid localStorage state
+    }
+  }
+  return createInitialGameState();
+}
+
+export default function App() {
+  const canvasMountRef = useRef<HTMLDivElement>(null);
+  const controllerRef = useRef<TerrainSceneController | null>(null);
+  const isFirstMapRenderRef = useRef(true);
+
+  const initialAutoStart =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('autostart') === '1';
+
+  const [appMode, setAppMode] = useState<AppScreenMode>(() =>
+    initialAutoStart ? 'playing' : 'title'
+  );
+  const appModeRef = useRef<AppScreenMode>(appMode);
+  appModeRef.current = appMode;
+
+  const [gameState, setGameState] = useState<GameState>(() => loadSavedGameState());
+  const gameStateRef = useRef<GameState>(gameState);
+
+  const [nearbyTarget, setNearbyTarget] = useState<NearbyInteractionTarget | null>(() =>
+    findNearestInteractable(gameState)
+  );
+  const nearbyTargetIdRef = useRef<string | null>(nearbyTarget?.id ?? null);
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuInitialTab, setMenuInitialTab] = useState<MenuTab>('party');
+
+  // Editor state — defaults to active RPG game map rather than generic RTS demo
+  const [mapSize, setMapSize] = useState<32 | 64 | 128>(32);
+  const [editorSource, setEditorSource] = useState<EditorMapSource>(() => ({
+    kind: 'game',
+    mapId: gameState.player.mapId,
+  }));
+  const editorSourceRef = useRef<EditorMapSource>(editorSource);
+  editorSourceRef.current = editorSource;
+
+  const [editorMapData, setEditorMapData] = useState<TerrainMapData>(() =>
+    cloneTerrainMap(WORLD_MAPS[gameState.player.mapId].terrain)
+  );
+  const lastSentEditorMapRef = useRef<TerrainMapData | null>(null);
+  const activeTerrainMap =
+    appMode === 'editor' ? editorMapData : WORLD_MAPS[gameState.player.mapId].terrain;
+
+  const [importedExtras, setImportedExtras] = useState<ImportedMapExtras | null>(null);
+  const [importReport, setImportReport] = useState<MapImportReport | null>(null);
+  const [reportCollapsed, setReportCollapsed] = useState(false);
+  const [frameOnNextMap, setFrameOnNextMap] = useState(false);
+
+  const [textureTable, setTextureTable] = useState<TextureMappingTable>(
+    () => DEFAULT_TEXTURE_MAPPING_TABLE
+  );
+  const [textureModalOpen, setTextureModalOpen] = useState(false);
+  const [textureJsonDraft, setTextureJsonDraft] = useState(() =>
+    stringifyTextureMappingTable(DEFAULT_TEXTURE_MAPPING_TABLE)
+  );
+  const [textureJsonError, setTextureJsonError] = useState<string | null>(null);
+
+  const [showGrid, setShowGrid] = useState(false);
+  const [wireframe, setWireframe] = useState(false);
+  const [showMarkers, setShowMarkers] = useState(true);
+  const [showPathability, setShowPathability] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const editorMapDataRef = useRef<TerrainMapData>(editorMapData);
+  editorMapDataRef.current = editorMapData;
+
+  const historyRef = useRef<TerrainHistoryManager>(new TerrainHistoryManager(60));
+  const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 });
+  const [lastEditorCategory, setLastEditorCategory] =
+    useState<Exclude<EditorToolCategory, 'navigate'>>('cliff');
+  const [editorSettings, setEditorSettings] = useState<EditorBrushSettings>({
+    category: 'navigate',
+    size: 3,
+    shape: 'circle',
+    strength: 4,
+    textureIndex: 0,
+    cliffTextureIndex: 0,
+    cliffMode: 'increase_1',
+    heightMode: 'raise',
+    flagMode: 'blight_add',
+    selectedPropTemplateId: 'slot:casa_01',
+    selectedPlayerIndex: 0,
+    propInteractionMode: 'place',
+    gizmoMode: 'scale',
+  });
+  const [hoverInfo, setHoverInfo] = useState<HoverVertexInfo | null>(null);
+  const [selectedPlacedObject, setSelectedPlacedObject] =
+    useState<PlacedObjectSummary | null>(null);
+  const [customModelNames, setCustomModelNames] = useState<string[]>([]);
+  const [modelsSnapshot, setModelsSnapshot] = useState<ModelRegistrySnapshot | null>(null);
+  const [modelsModalOpen, setModelsModalOpen] = useState(false);
+  const [riggingModalOpen, setRiggingModalOpen] = useState(false);
+  const [headerCollapsed, setHeaderCollapsed] = useState(false);
+
+  const displayRef = useRef({ showGrid, wireframe });
+  displayRef.current = { showGrid, wireframe };
+
+  const [stats, setStats] = useState<TerrainSceneStats>({
+    tileCount: 0,
+    cliffCount: 0,
+    rampCount: 0,
+    waterTileCount: 0,
+    shallowWaterCount: 0,
+    deepWaterCount: 0,
+    drawCalls: 0,
+    fps: 0,
+    isSoftwareGl: false,
+  });
+
+  // Mirror game state to document.body.dataset.state
+  useEffect(() => {
+    document.body.dataset.state = appMode;
+  }, [appMode]);
+
+  const commitGameState = useCallback((next: GameState) => {
+    const prevMapId = gameStateRef.current.player.mapId;
+    gameStateRef.current = next;
+    setGameState(next);
+    const nearest = findNearestInteractable(next);
+    nearbyTargetIdRef.current = nearest?.id ?? null;
+    setNearbyTarget(nearest);
+    controllerRef.current?.setGameStateSnapshot(next);
+
+    if (prevMapId !== next.player.mapId && appModeRef.current !== 'editor') {
+      controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
+        showGrid: false,
+        wireframe: false,
+        textureTable,
+        extras: null,
+        frameCamera: false,
+      });
+    }
+  }, [textureTable]);
+
+  // Persist save automatically on milestone changes
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(gameState));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [gameState.questStage, gameState.party.length, gameState.inventory.pokeballs, gameState.inventory.potions, gameState.defeatedRival, gameState.firstWildCaught, gameState.discoveredMaps.length]);
+
+  // Auto-resolve Pokéball capture animation after short suspense
+  useEffect(() => {
+    if (gameState.battle?.phase !== 'animating_capture') return;
+    const timer = window.setTimeout(() => {
+      commitGameState(resolvePokeballCapture(gameStateRef.current));
+    }, 1050);
+    return () => window.clearTimeout(timer);
+  }, [gameState.battle?.phase, commitGameState]);
+
+  // Auto-clear transient toast after 4.5s
+  useEffect(() => {
+    if (!gameState.toastMessage) return;
+    const timer = window.setTimeout(() => {
+      commitGameState({ ...gameStateRef.current, toastMessage: null });
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [gameState.toastMessage, commitGameState]);
+
+  // Auto-clear discovery banner after 5.5s
+  useEffect(() => {
+    if (!gameState.bannerMessage) return;
+    const timer = window.setTimeout(() => {
+      commitGameState({ ...gameStateRef.current, bannerMessage: null });
+    }, 5500);
+    return () => window.clearTimeout(timer);
+  }, [gameState.bannerMessage, commitGameState]);
+
+  // Handle 3D object click in Play Mode
+  const handleGameObjectClicked = useCallback(
+    (interactId: string) => {
+      const current = gameStateRef.current;
+      if (current.dialogue || current.battle || current.starterModalOpen) return;
+      const def = WORLD_MAPS[current.player.mapId];
+      const npc = def.npcs.find((n) => n.id === interactId);
+      const item = def.interactables.find((i) => i.id === interactId);
+      const nearest = findNearestInteractable(current);
+      if (nearest && nearest.id === interactId) {
+        commitGameState(interactWithTarget(current, nearest));
+        return;
+      }
+      if (npc || item) {
+        commitGameState({
+          ...current,
+          toastMessage: `Acércate un poco más a ${npc?.name ?? item?.label} para interactuar.`,
+        });
+      }
+    },
+    [commitGameState]
+  );
+
+  // Mount WebGLRenderer once
+  useEffect(() => {
+    const mount = canvasMountRef.current;
+    if (!mount) return;
+
+    const initialTerrain =
+      appModeRef.current === 'editor'
+        ? editorMapDataRef.current
+        : WORLD_MAPS[gameStateRef.current.player.mapId].terrain;
+
+    const controller = new TerrainSceneController(mount, initialTerrain, {
+      showGrid,
+      wireframe,
+      textureTable,
+      extras: importedExtras,
+      overlayOptions: {
+        showMarkers,
+        showPathability,
+        showCameraBounds: true,
+      },
+      editorSettings,
+      appMode: appModeRef.current,
+      gameState: gameStateRef.current,
+      onGamePlayerStep: (nextX, nextY, facingRad, distanceMoved) => {
+        const prev = gameStateRef.current;
+        const next = stepPlayerMovement(prev, nextX, nextY, facingRad, distanceMoved);
+        gameStateRef.current = next;
+        controllerRef.current?.setGameStateSnapshot(next);
+
+        const nextNearest = findNearestInteractable(next);
+        const nextNearestId = nextNearest?.id ?? null;
+        const discreteChange =
+          next.player.mapId !== prev.player.mapId ||
+          next.battle !== prev.battle ||
+          next.dialogue !== prev.dialogue ||
+          next.bannerMessage !== prev.bannerMessage ||
+          next.questStage !== prev.questStage ||
+          nextNearestId !== nearbyTargetIdRef.current;
+
+        if (discreteChange) {
+          nearbyTargetIdRef.current = nextNearestId;
+          setNearbyTarget(nextNearest);
+          setGameState(next);
+
+          if (next.player.mapId !== prev.player.mapId) {
+            controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
+              showGrid: false,
+              wireframe: false,
+              textureTable,
+              extras: null,
+              frameCamera: false,
+            });
+          }
+        }
+      },
+      onGameObjectClicked: (interactId) => handleGameObjectClicked(interactId),
+      onStats: (nextStats) => setStats(nextStats),
+      onHoverVertex: (info) => setHoverInfo(info),
+      onCustomModelsChanged: (names: string[]) => setCustomModelNames(names),
+      onModelsSnapshot: (snapshot: ModelRegistrySnapshot) => setModelsSnapshot(snapshot),
+      onSelectedPlacedObjectChange: (selected) => setSelectedPlacedObject(selected),
+      onStrokeCommitted: (beforeVertices: TerrainVertex[], settings: EditorBrushSettings) => {
+        if (historyRef.current.recordStroke(settings.category, beforeVertices, editorMapDataRef.current)) {
+          setHistoryCounts({
+            undo: historyRef.current.undoCount,
+            redo: historyRef.current.redoCount,
+          });
+        }
+      },
+    });
+    controllerRef.current = controller;
+
+    return () => {
+      controller.dispose();
+      controllerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const syncActiveGameMapFromEditor = useCallback(() => {
+    const src = editorSourceRef.current;
+    if (src.kind !== 'game') return;
+    const editedProps = controllerRef.current?.exportPlacedProps();
+    syncGameMapFromEditor(src.mapId, editorMapDataRef.current, editedProps);
+  }, []);
+
+  const loadGameMapIntoEditor = useCallback(
+    (mapId: MapId) => {
+      const controller = controllerRef.current;
+      const nextTerrain = cloneTerrainMap(WORLD_MAPS[mapId].terrain);
+      const nextSource: EditorMapSource = { kind: 'game', mapId };
+
+      historyRef.current.clear();
+      setHistoryCounts({ undo: 0, redo: 0 });
+      setErrorMessage(null);
+      setImportedExtras(null);
+      setImportReport(null);
+      setEditorSource(nextSource);
+      editorSourceRef.current = nextSource;
+      setEditorMapData(nextTerrain);
+      editorMapDataRef.current = nextTerrain;
+      lastSentEditorMapRef.current = nextTerrain;
+
+      if (controller) {
+        controller.setEditorGameMapPreview(mapId);
+        controller.setAppMode('editor');
+        controller.setMap(nextTerrain, {
+          showGrid: displayRef.current.showGrid,
+          wireframe: displayRef.current.wireframe,
+          textureTable,
+          extras: null,
+          frameCamera: true,
+        });
+        controller.loadPlacedProps(WORLD_MAPS[mapId].props);
+      }
+    },
+    [textureTable]
+  );
+
+  // Sync mode changes with Three.js scene
+  const switchAppMode = useCallback(
+    (nextMode: AppScreenMode) => {
+      const prevMode = appModeRef.current;
+      let returnNotice: string | null = null;
+      if (prevMode === 'editor' && nextMode !== 'editor') {
+        const src = editorSourceRef.current;
+        syncActiveGameMapFromEditor();
+        if (nextMode === 'playing') {
+          if (src.kind === 'game' && src.mapId !== gameStateRef.current.player.mapId) {
+            returnNotice = `Cambios guardados en ${WORLD_MAPS[src.mapId].name}. Estás en ${WORLD_MAPS[gameStateRef.current.player.mapId].name}.`;
+          } else if (src.kind === 'demo') {
+            returnNotice =
+              'Los mapas Demo no forman parte del mundo de aventura; edita Pueblo Brisa o Ruta 1 Norte para ver cambios al jugar.';
+          }
+        }
+      }
+
+      if (nextMode === 'editor') {
+        setMenuOpen(false);
+      }
+
+      setAppMode(nextMode);
+      appModeRef.current = nextMode;
+      const controller = controllerRef.current;
+      if (!controller) return;
+
+      if (nextMode === 'editor') {
+        if (editorSourceRef.current.kind !== 'imported') {
+          loadGameMapIntoEditor(gameStateRef.current.player.mapId);
+        } else {
+          controller.setEditorGameMapPreview(null);
+          controller.setAppMode('editor');
+          controller.setMap(editorMapDataRef.current, {
+            showGrid: displayRef.current.showGrid,
+            wireframe: displayRef.current.wireframe,
+            textureTable,
+            extras: importedExtras,
+            frameCamera: true,
+          });
+        }
+      } else {
+        if (returnNotice) {
+          const nextState = { ...gameStateRef.current, toastMessage: returnNotice };
+          gameStateRef.current = nextState;
+          setGameState(nextState);
+        }
+        controller.setMap(WORLD_MAPS[gameStateRef.current.player.mapId].terrain, {
+          showGrid: false,
+          wireframe: false,
+          textureTable,
+          extras: null,
+          frameCamera: false,
+        });
+        controller.setGameStateSnapshot(gameStateRef.current);
+        controller.setAppMode(nextMode);
+      }
+    },
+    [importedExtras, loadGameMapIntoEditor, syncActiveGameMapFromEditor, textureTable]
+  );
+
+  useEffect(() => {
+    if (isFirstMapRenderRef.current) {
+      isFirstMapRenderRef.current = false;
+      return;
+    }
+    if (appModeRef.current !== 'editor') return;
+    if (lastSentEditorMapRef.current === editorMapData) {
+      lastSentEditorMapRef.current = null;
+      return;
+    }
+    controllerRef.current?.setMap(editorMapData, {
+      showGrid: displayRef.current.showGrid,
+      wireframe: displayRef.current.wireframe,
+      textureTable,
+      extras: importedExtras,
+      frameCamera: frameOnNextMap,
+    });
+    if (frameOnNextMap) {
+      setFrameOnNextMap(false);
+    }
+  }, [editorMapData, importedExtras, textureTable, frameOnNextMap]);
+
+  useEffect(() => {
+    if (appMode === 'editor') {
+      controllerRef.current?.setDisplayOptions({ showGrid, wireframe });
+    }
+  }, [showGrid, wireframe, appMode]);
+
+  useEffect(() => {
+    controllerRef.current?.setOverlayOptions({
+      showMarkers,
+      showPathability,
+      showCameraBounds: true,
+    });
+  }, [showMarkers, showPathability]);
+
+  useEffect(() => {
+    controllerRef.current?.setEditorSettings(editorSettings);
+    if (editorSettings.category !== 'navigate') {
+      setLastEditorCategory(editorSettings.category);
+    } else {
+      setHoverInfo(null);
+    }
+  }, [editorSettings]);
+
+  const handleStartAdventure = useCallback(() => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    switchAppMode('playing');
+  }, [switchAppMode]);
+
+  const handleInteract = useCallback(() => {
+    const cur = gameStateRef.current;
+    if (cur.dialogue) {
+      commitGameState(advanceDialogue(cur));
+      return;
+    }
+    const target = findNearestInteractable(cur);
+    if (target) {
+      commitGameState(interactWithTarget(cur, target));
+    }
+  }, [commitGameState]);
+
+  const handleUndo = useCallback(() => {
+    if (historyRef.current.undo(editorMapDataRef.current)) {
+      setHistoryCounts({
+        undo: historyRef.current.undoCount,
+        redo: historyRef.current.redoCount,
+      });
+      controllerRef.current?.refreshTerrainGeometry();
+    }
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    if (historyRef.current.redo(editorMapDataRef.current)) {
+      setHistoryCounts({
+        undo: historyRef.current.undoCount,
+        redo: historyRef.current.redoCount,
+      });
+      controllerRef.current?.refreshTerrainGeometry();
+    }
+  }, []);
+
+  // Global keyboard shortcuts for Title, Playing, Paused, and Editor
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (textureModalOpen || modelsModalOpen) return;
+      const activeEl = document.activeElement;
+      const tag = (activeEl?.tagName ?? '').toLowerCase();
+      if (tag === 'textarea') return;
+      if (tag === 'input' && (activeEl as HTMLInputElement).type !== 'range') return;
+
+      if (appModeRef.current === 'title') {
+        if (e.code === 'Enter' || e.code === 'Space') {
+          e.preventDefault();
+          handleStartAdventure();
+        }
+        return;
+      }
+
+      if (appModeRef.current === 'playing') {
+        if (e.code === 'Escape' || e.code === 'KeyP') {
+          e.preventDefault();
+          if (menuOpen) {
+            setMenuOpen(false);
+          } else if (gameStateRef.current.starterModalOpen) {
+            commitGameState({ ...gameStateRef.current, starterModalOpen: false });
+          } else {
+            switchAppMode('paused');
+          }
+          return;
+        }
+        if (e.code === 'KeyM' && !gameStateRef.current.battle && !gameStateRef.current.starterModalOpen) {
+          e.preventDefault();
+          setMenuInitialTab('party');
+          setMenuOpen((prev) => !prev);
+          return;
+        }
+        if (
+          (e.code === 'Space' || e.code === 'Enter' || e.code === 'KeyE') &&
+          !menuOpen &&
+          !gameStateRef.current.battle &&
+          !gameStateRef.current.starterModalOpen
+        ) {
+          e.preventDefault();
+          handleInteract();
+          return;
+        }
+      } else if (appModeRef.current === 'paused') {
+        if (e.code === 'Escape' || e.code === 'KeyP') {
+          e.preventDefault();
+          switchAppMode('playing');
+          return;
+        }
+      }
+
+      if (appModeRef.current === 'editor') {
+        if (!(e.ctrlKey || e.metaKey)) return;
+        const key = e.key.toLowerCase();
+        if (key === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+        } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleStartAdventure,
+    handleInteract,
+    handleUndo,
+    handleRedo,
+    commitGameState,
+    switchAppMode,
+    menuOpen,
+    textureModalOpen,
+    modelsModalOpen,
+  ]);
+
+  const handleSelectGameMapInEditor = (mapId: MapId) => {
+    if (editorSourceRef.current.kind === 'game' && editorSourceRef.current.mapId !== mapId) {
+      syncActiveGameMapFromEditor();
+    }
+    loadGameMapIntoEditor(mapId);
+  };
+
+  const handleMapSizeChange = (size: 32 | 64 | 128) => {
+    if (editorSourceRef.current.kind === 'game') {
+      syncActiveGameMapFromEditor();
+    }
+    historyRef.current.clear();
+    setHistoryCounts({ undo: 0, redo: 0 });
+    setMapSize(size);
+    const nextSrc: EditorMapSource = { kind: 'demo', size };
+    setEditorSource(nextSrc);
+    editorSourceRef.current = nextSrc;
+    setErrorMessage(null);
+    setImportedExtras(null);
+    setImportReport(null);
+    setFrameOnNextMap(true);
+    controllerRef.current?.setEditorGameMapPreview(null);
+    controllerRef.current?.loadPlacedProps([]);
+    setEditorMapData(createDemoTerrainMap(size));
+  };
+
+  const handleImportMap = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (!(reader.result instanceof ArrayBuffer)) return;
+      try {
+        if (editorSourceRef.current.kind === 'game') {
+          syncActiveGameMapFromEditor();
+        }
+        const bundle = loadMapFromFileBytes(reader.result, file.name, textureTable);
+        historyRef.current.clear();
+        setHistoryCounts({ undo: 0, redo: 0 });
+        setErrorMessage(null);
+        const nextSrc: EditorMapSource = { kind: 'imported', name: file.name };
+        setEditorSource(nextSrc);
+        editorSourceRef.current = nextSrc;
+        setImportedExtras(bundle.extras);
+        setImportReport(bundle.report);
+        setReportCollapsed(false);
+        setFrameOnNextMap(true);
+        controllerRef.current?.setEditorGameMapPreview(null);
+        controllerRef.current?.loadPlacedProps([]);
+        setEditorSettings((prev) => ({
+          ...prev,
+          textureIndex: Math.min(
+            prev.textureIndex,
+            Math.max(0, bundle.map.groundTextures.length - 1)
+          ),
+          cliffTextureIndex: Math.min(
+            prev.cliffTextureIndex,
+            Math.max(0, bundle.map.cliffTextures.length - 1)
+          ),
+        }));
+        setEditorMapData(bundle.map);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  };
+
+  const handleExportW3E = () => {
+    const bytes = writeW3E(editorMapData);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'war3map.w3e';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const openTextureModal = () => {
+    setTextureJsonDraft(stringifyTextureMappingTable(textureTable));
+    setTextureJsonError(null);
+    setTextureModalOpen(true);
+  };
+
+  const handleApplyTextureJson = () => {
+    try {
+      const nextTable = parseTextureMappingJson(textureJsonDraft);
+      setTextureJsonError(null);
+      setTextureTable(nextTable);
+      setImportReport((prev) =>
+        prev ? recomputeReportTextureWarnings(prev, nextTable) : prev
+      );
+      setTextureModalOpen(false);
+    } catch (err) {
+      setTextureJsonError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleResetTextureJson = () => {
+    const fresh = DEFAULT_TEXTURE_MAPPING_TABLE;
+    setTextureJsonDraft(stringifyTextureMappingTable(fresh));
+    setTextureJsonError(null);
+    setTextureTable(fresh);
+    setImportReport((prev) =>
+      prev ? recomputeReportTextureWarnings(prev, fresh) : prev
+    );
+  };
+
+  const handleQuickAddUnknown = (code: string) => {
+    try {
+      const current = parseTextureMappingJson(textureJsonDraft);
+      if (!current[code]) {
+        current[code] = {
+          label: `Textura ${code}`,
+          license: 'CC0-1.0',
+          source: `cc0:${code.toLowerCase()}`,
+          style: 'grass',
+          palette: {
+            base: [84, 140, 68],
+            dark: [50, 92, 42],
+            light: [120, 178, 96],
+            accent: [68, 118, 56],
+          },
+        };
+        setTextureJsonDraft(stringifyTextureMappingTable(current));
+        setTextureJsonError(null);
+      }
+    } catch (err) {
+      setTextureJsonError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const questObjective = useMemo(
+    () => getQuestObjectiveText(gameState.questStage),
+    [gameState.questStage]
+  );
+  const currentMapDef = WORLD_MAPS[gameState.player.mapId];
+  const caughtCount = Object.values(gameState.pokedex).filter((p) => p.caught).length;
+
+  const dims = getMapDimensionsInTiles(activeTerrainMap);
+  const unknownSet = new Set([
+    ...(importReport?.unknownGroundTextures ?? []),
+    ...(importReport?.unknownCliffTextures ?? []),
+  ]);
+
+  return (
+    <div className="relative h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
+      {/* Dedicated WebGL2 Canvas Mount */}
+      <div
+        ref={canvasMountRef}
+        data-testid="terrain-viewport"
+        className="absolute inset-0 select-none"
+      />
+
+      {/* ==================== TITLE SCREEN ==================== */}
+      {appMode === 'title' && (
+        <div
+          data-testid="title-screen"
+          className="fixed inset-0 z-30 flex flex-col justify-between p-5 sm:p-10 pointer-events-none"
+        >
+          <div className="max-w-lg rounded-2xl bg-slate-950/90 border border-slate-700/80 shadow-2xl p-5 sm:p-7 pointer-events-auto">
+            <div className="flex items-center gap-4">
+              <TitleEmblem className="w-14 h-14 sm:w-16 sm:h-16 shrink-0" />
+              <div>
+                <h1 className="font-display text-2xl sm:text-4xl font-extrabold tracking-tight text-slate-50">
+                  Soulcraft: Brisa
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-300 mt-1">
+                  Aventura 3D de Entrenadores y Editor de Terreno Warcraft III
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-6 flex flex-col sm:flex-row gap-3">
+              <button
+                type="button"
+                data-start="true"
+                onClick={handleStartAdventure}
+                className="min-h-[52px] flex-1 px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-base flex items-center justify-center gap-2 shadow-lg transition active:scale-95 whitespace-nowrap"
+              >
+                <Play className="w-5 h-5 fill-current" />
+                <span>Jugar Aventura</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="open-editor-from-title"
+                onClick={() => switchAppMode('editor')}
+                className="min-h-[52px] px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-display font-semibold text-sm flex items-center justify-center gap-2 transition active:scale-95 whitespace-nowrap"
+              >
+                <Brush className="w-4 h-4 text-amber-400" />
+                <span>Editor de Mapas</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="text-center sm:text-left">
+            <span className="inline-block px-3 py-1.5 rounded-lg bg-slate-950/85 text-xs text-slate-300">
+              WASD / Joystick Mover · Espacio / E Interactuar · M Menú · Esc Pausa
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== PLAYING HUD ==================== */}
+      {appMode === 'playing' && (
+        <div className="fixed inset-0 z-20 pointer-events-none">
+          {/* Compact Top Bar (<= 15% mobile height) */}
+          <div className="flex items-start justify-between gap-2 p-2.5 sm:p-4">
+            {/* Top-Left: Zone + Guided Quest Objective */}
+            <div
+              data-testid="quest-hud"
+              className="max-w-[68%] sm:max-w-md rounded-xl bg-slate-950/90 border border-slate-800 px-3 py-2 shadow-lg pointer-events-auto"
+            >
+              <div className="flex items-center gap-2 text-[11px] text-amber-400 font-semibold">
+                <Compass className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{currentMapDef.name}</span>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <span className="text-slate-300 font-mono tabular-nums shrink-0">
+                  Dex {caughtCount}/{CREATURE_SPECIES.length}
+                </span>
+              </div>
+              <div className="font-display font-bold text-xs sm:text-sm text-slate-50 truncate mt-0.5">
+                {questObjective.title}
+              </div>
+              <div className="hidden sm:block text-[11px] text-slate-400 truncate">
+                {questObjective.hint}
+              </div>
+            </div>
+
+            {/* Top-Right: Compact Inventory & Utility Buttons */}
+            <div className="flex items-center gap-1.5 pointer-events-auto">
+              <div className="hidden md:flex items-center gap-3 px-3 py-2 rounded-xl bg-slate-950/90 border border-slate-800 text-xs font-mono tabular-nums">
+                <span className="inline-flex items-center gap-1.5" title="Pokébolas">
+                  <PokeballIcon className="w-4 h-4" />
+                  <span>{gameState.inventory.pokeballs}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5" title="Pociones">
+                  <PotionIcon className="w-4 h-4" />
+                  <span>{gameState.inventory.potions}</span>
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => switchAppMode('editor')}
+                aria-label="Abrir Editor de Mapas"
+                title="Editor de Mapas"
+                className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center justify-center gap-1.5 text-xs font-semibold transition"
+              >
+                <Brush className="w-4 h-4 text-amber-400" />
+                <span className="hidden sm:inline">Editor</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => switchAppMode('paused')}
+                aria-label="Pausar juego"
+                title="Pausar (Esc)"
+                className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center justify-center transition"
+              >
+                <Pause className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Discovery / Milestone Banner */}
+          {gameState.bannerMessage && !gameState.battle && (
+            <div
+              data-testid="discovery-banner"
+              className="mx-auto mt-1 max-w-md px-3 pointer-events-auto"
+            >
+              <div className="rounded-xl bg-slate-950/95 border-2 border-emerald-500/80 px-4 py-2.5 shadow-2xl flex items-center justify-between gap-3">
+                <div>
+                  <div className="font-display font-bold text-sm text-emerald-300">
+                    {gameState.bannerMessage.title}
+                  </div>
+                  <div className="text-xs text-slate-300">
+                    {gameState.bannerMessage.subtitle}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => commitGameState({ ...gameStateRef.current, bannerMessage: null })}
+                  aria-label="Cerrar aviso de mapa"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Transient Toast */}
+          {gameState.toastMessage && !gameState.battle && (
+            <div
+              role="status"
+              data-testid="game-toast"
+              className="mx-auto mt-2 max-w-sm px-3 pointer-events-none"
+            >
+              <div className="rounded-xl bg-amber-500 text-slate-950 font-semibold text-xs px-3.5 py-2 shadow-xl text-center">
+                {gameState.toastMessage}
+              </div>
+            </div>
+          )}
+
+          {/* Mobile-First Thumb Controls */}
+          <MobileControls
+            nearbyTarget={nearbyTarget}
+            onJoystickMove={(vx, vy) => controllerRef.current?.setVirtualJoystick(vx, vy)}
+            onInteract={handleInteract}
+            onOpenMenu={() => {
+              setMenuInitialTab('party');
+              setMenuOpen(true);
+            }}
+            onOpenPokedex={() => {
+              setMenuInitialTab('pokedex');
+              setMenuOpen(true);
+            }}
+            disabled={Boolean(
+              gameState.dialogue ||
+                gameState.battle ||
+                gameState.starterModalOpen ||
+                menuOpen
+            )}
+          />
+
+          {/* NPC Dialogue Box */}
+          {gameState.dialogue && (
+            <DialogueBox
+              dialogue={gameState.dialogue}
+              onAdvance={() => commitGameState(advanceDialogue(gameStateRef.current))}
+            />
+          )}
+
+          {/* 3-Starter Selection Modal */}
+          <StarterSelectionModal
+            open={gameState.starterModalOpen}
+            onSelect={(speciesId) => commitGameState(chooseStarter(gameStateRef.current, speciesId))}
+            onClose={() =>
+              commitGameState({ ...gameStateRef.current, starterModalOpen: false })
+            }
+          />
+
+          {/* 1v1 Battle Arena */}
+          {gameState.battle && (
+            <BattleOverlay
+              battle={gameState.battle}
+              party={gameState.party}
+              inventory={gameState.inventory}
+              onUseMove={(moveIdx) =>
+                commitGameState(executeBattleMove(gameStateRef.current, moveIdx))
+              }
+              onUsePotion={() => commitGameState(usePotionInBattle(gameStateRef.current))}
+              onThrowPokeball={() => commitGameState(throwPokeballInBattle(gameStateRef.current))}
+              onFlee={() => commitGameState(fleeWildBattle(gameStateRef.current))}
+              onFinishBattle={() => commitGameState(finishBattle(gameStateRef.current))}
+            />
+          )}
+
+          {/* In-Game Menu (Party, Pokédex, Bag, Editor Switch) */}
+          <GameMenuModal
+            open={menuOpen}
+            initialTab={menuInitialTab}
+            gameState={gameState}
+            onClose={() => setMenuOpen(false)}
+            onUsePotionOnParty={(idx) =>
+              commitGameState(usePotionOutOfBattle(gameStateRef.current, idx))
+            }
+            onOpenEditor={() => switchAppMode('editor')}
+            onSaveGame={() => {
+              window.localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(gameStateRef.current));
+              commitGameState({
+                ...gameStateRef.current,
+                toastMessage: 'Progreso guardado localmente.',
+              });
+            }}
+            onResetAdventure={() => {
+              const fresh = createInitialGameState();
+              window.localStorage.removeItem(SAVE_STORAGE_KEY);
+              commitGameState(fresh);
+            }}
+          />
+        </div>
+      )}
+
+      {/* ==================== PAUSED MODAL ==================== */}
+      {appMode === 'paused' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Juego en pausa"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/85 p-4 pointer-events-auto"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 space-y-4">
+            <h2 className="font-display text-xl font-bold text-slate-50 text-center">
+              Aventura en Pausa
+            </h2>
+            <div className="grid grid-cols-2 gap-2 text-xs font-mono tabular-nums bg-slate-950/75 border border-slate-800 rounded-xl p-3">
+              <div>
+                <div className="text-slate-400">Zona</div>
+                <div className="text-slate-100 font-bold truncate">{currentMapDef.name}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Pokédex</div>
+                <div className="text-emerald-400 font-bold">
+                  {caughtCount}/{CREATURE_SPECIES.length} capturados
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => switchAppMode('playing')}
+                className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-sm transition"
+              >
+                Reanudar Aventura
+              </button>
+              <button
+                type="button"
+                onClick={() => switchAppMode('editor')}
+                className="w-full min-h-[46px] rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-sm transition"
+              >
+                Abrir Editor de Mapas
+              </button>
+              <button
+                type="button"
+                onClick={() => switchAppMode('title')}
+                className="w-full min-h-[46px] rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 font-semibold text-sm transition"
+              >
+                Volver al Título
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MAP EDITOR UI ==================== */}
+      {appMode === 'editor' && (
+        <>
+          <div className="absolute top-3 left-3 right-3 z-20 flex flex-col gap-3 pointer-events-none">
+            <header className="flex flex-col gap-2.5 px-4 py-2.5 rounded-xl bg-stone-950/90 border border-stone-800 shadow-lg pointer-events-auto select-none">
+              <div className="flex items-center justify-between gap-3">
+                <div
+                  className="flex items-center gap-2.5 cursor-pointer"
+                  onClick={() => setHeaderCollapsed(!headerCollapsed)}
+                >
+                  <Layers className="w-5 h-5 text-amber-400 shrink-0" />
+                  <div>
+                    <h1 className="text-sm font-bold tracking-wide text-stone-50">
+                      {editorSource.kind === 'game'
+                        ? `Editor de Mapas — ${WORLD_MAPS[editorSource.mapId].name} (${dims.width}×${dims.height})`
+                        : editorSource.kind === 'imported'
+                          ? `Editor de Mapas — ${editorSource.name} (${dims.width}×${dims.height})`
+                          : `Motor RTS — Demo (${dims.width}×${dims.height})`}
+                    </h1>
+                    {!headerCollapsed && (
+                      <p className="text-xs text-stone-400">
+                        v{editorMapData.version} • {stats.tileCount} suelo • {stats.cliffCount} acantilados • {stats.rampCount} rampas • {stats.waterTileCount} agua • {stats.drawCalls} draw calls
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="return-to-game-button"
+                    onClick={() => switchAppMode('playing')}
+                    className="min-h-[36px] px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap"
+                  >
+                    <Gamepad2 className="w-3.5 h-3.5" />
+                    <span>Volver al Juego</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setHeaderCollapsed(!headerCollapsed)}
+                    aria-label={headerCollapsed ? 'Expandir menú superior' : 'Minimizar menú superior'}
+                    className="px-2 py-1 rounded-md bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 text-xs font-medium flex items-center gap-1 transition"
+                  >
+                    <span>{headerCollapsed ? 'Mostrar Menú' : 'Minimizar'}</span>
+                    {headerCollapsed ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {!headerCollapsed && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-stone-800/80">
+                  <div
+                    className="inline-flex rounded-lg bg-stone-900 border border-stone-700 p-0.5"
+                    role="group"
+                    aria-label="Mapas del juego"
+                  >
+                    {GAME_MAP_IDS.map((id) => {
+                      const def = WORLD_MAPS[id];
+                      const active = editorSource.kind === 'game' && editorSource.mapId === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          data-testid={`editor-game-map-${id}`}
+                          onClick={() => handleSelectGameMapInEditor(id)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
+                            active
+                              ? 'bg-emerald-500 text-stone-950'
+                              : 'text-stone-200 hover:bg-stone-800'
+                          }`}
+                        >
+                          {def.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div
+                    className="inline-flex rounded-lg bg-stone-900 border border-stone-700 p-0.5"
+                    role="group"
+                    aria-label="Plantillas de terreno demo"
+                  >
+                    {([32, 64, 128] as const).map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => handleMapSizeChange(s)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
+                          editorSource.kind === 'demo' && mapSize === s
+                            ? 'bg-amber-500 text-stone-950'
+                            : 'text-stone-300 hover:bg-stone-800'
+                        }`}
+                      >
+                        Demo {s}×{s}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditorSettings((prev) => ({
+                        ...prev,
+                        category: prev.category === 'navigate' ? lastEditorCategory : 'navigate',
+                      }))
+                    }
+                    aria-pressed={editorSettings.category !== 'navigate'}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                      editorSettings.category !== 'navigate'
+                        ? 'bg-amber-500 border-amber-400 text-stone-950 font-semibold'
+                        : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Brush className="w-3.5 h-3.5" />
+                    <span>Editor terreno</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowGrid((prev) => !prev)}
+                    aria-pressed={showGrid}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                      showGrid
+                        ? 'bg-amber-600 border-amber-500 text-stone-950 font-semibold'
+                        : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Grid3X3 className="w-3.5 h-3.5" />
+                    <span>Rejilla</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setWireframe((prev) => !prev)}
+                    aria-pressed={wireframe}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                      wireframe
+                        ? 'bg-amber-600 border-amber-500 text-stone-950 font-semibold'
+                        : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Malla</span>
+                  </button>
+
+                  {importedExtras && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setShowMarkers((prev) => !prev)}
+                        aria-pressed={showMarkers}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                          showMarkers
+                            ? 'bg-emerald-600 border-emerald-500 text-white font-semibold'
+                            : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                        }`}
+                      >
+                        <MapPin className="w-3.5 h-3.5" />
+                        <span>Marcadores</span>
+                      </button>
+
+                      {importedExtras.wpm && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPathability((prev) => !prev)}
+                          aria-pressed={showPathability}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                            showPathability
+                              ? 'bg-rose-600 border-rose-500 text-white font-semibold'
+                              : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                          }`}
+                        >
+                          <Route className="w-3.5 h-3.5" />
+                          <span>Paso (.wpm)</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={openTextureModal}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                  >
+                    <FileJson className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Texturas JSON</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setModelsModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                  >
+                    <Boxes className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Modelos 3D</span>
+                    {(modelsSnapshot?.warnings.length ?? 0) > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[10px]">
+                        {modelsSnapshot!.warnings.length}!
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setRiggingModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                  >
+                    <Bone className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Estudio Rigging</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => controllerRef.current?.resetCamera()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Centrar cámara</span>
+                  </button>
+
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 cursor-pointer transition">
+                    <Upload className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Importar mapa</span>
+                    <input
+                      type="file"
+                      accept=".w3e,.w3m,.w3x"
+                      onChange={handleImportMap}
+                      className="hidden"
+                      aria-label="Importar archivo de mapa (.w3e, .w3m o .w3x)"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={handleExportW3E}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Exportar .w3e</span>
+                  </button>
+                </div>
+              )}
+            </header>
+
+            <div className="flex items-start justify-between gap-3 pointer-events-none">
+              <div className="flex flex-col items-start gap-2.5 flex-1 min-w-0 pointer-events-none">
+                {errorMessage && (
+                  <div
+                    role="alert"
+                    className="max-w-xl flex items-start gap-2.5 px-4 py-3 rounded-xl bg-red-950/95 border border-red-700 text-red-100 text-xs shadow-xl pointer-events-auto"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <div className="flex-1 leading-relaxed">{errorMessage}</div>
+                    <button
+                      type="button"
+                      onClick={() => setErrorMessage(null)}
+                      aria-label="Cerrar mensaje de error"
+                      className="text-red-300 hover:text-white"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                {editorSettings.category !== 'navigate' && (
+                  <EditorPalette
+                    mapData={editorMapData}
+                    textureTable={textureTable}
+                    settings={editorSettings}
+                    onChange={setEditorSettings}
+                    canUndo={historyCounts.undo > 0}
+                    canRedo={historyCounts.redo > 0}
+                    undoCount={historyCounts.undo}
+                    redoCount={historyCounts.redo}
+                    onUndo={handleUndo}
+                    onRedo={handleRedo}
+                    onImportCustomModel={async (file: File) => {
+                      try {
+                        const importedName = await controllerRef.current?.importCustomModel(file);
+                        if (importedName) {
+                          setEditorSettings((prev) => ({
+                            ...prev,
+                            category: 'props',
+                            propInteractionMode: 'place',
+                            selectedPropTemplateId: `custom:${importedName}`,
+                          }));
+                        }
+                        setErrorMessage(null);
+                      } catch (err) {
+                        setErrorMessage(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    onImportModZip={async (file: File) => {
+                      try {
+                        const count = await controllerRef.current?.importModZip(file);
+                        if (count && count > 0) {
+                          const selectedId = controllerRef.current?.getSelectedPropTemplateId();
+                          if (selectedId) {
+                            setEditorSettings((prev) => ({
+                              ...prev,
+                              category: 'props',
+                              propInteractionMode: 'place',
+                              selectedPropTemplateId: selectedId,
+                            }));
+                          }
+                        }
+                        setErrorMessage(
+                          count && count > 0
+                            ? null
+                            : 'No se encontraron modelos 3D válidos en el archivo ZIP.'
+                        );
+                      } catch (err) {
+                        setErrorMessage(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    customModelNames={customModelNames}
+                    modelsSnapshot={modelsSnapshot}
+                    onOpenModelsModal={() => setModelsModalOpen(true)}
+                    selectedPlacedObject={selectedPlacedObject}
+                    onChangeSelectedScale={(scale) =>
+                      controllerRef.current?.updateSelectedPlacedObjectScale(scale)
+                    }
+                    onChangeSelectedRotation={(deg) =>
+                      controllerRef.current?.updateSelectedPlacedObjectRotation(deg)
+                    }
+                    onDeselectPlacedObject={() => controllerRef.current?.selectPlacedObject(null)}
+                    onDeleteSelectedPlacedObject={() =>
+                      controllerRef.current?.deleteSelectedPlacedObject()
+                    }
+                  />
+                )}
+              </div>
+
+              {importReport && (
+                <aside
+                  data-testid="import-report"
+                  className="w-96 max-w-[calc(100vw-1.5rem)] rounded-xl bg-stone-950/92 border border-stone-800 shadow-2xl text-xs text-stone-200 pointer-events-auto shrink-0"
+                >
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-stone-800">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[10px] uppercase">
+                          .{importReport.containerType}
+                        </span>
+                        <h2 className="font-bold text-stone-50 truncate">{importReport.mapName}</h2>
+                      </div>
+                      <p className="text-[11px] text-stone-400 truncate">{importReport.fileName}</p>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setReportCollapsed((prev) => !prev)}
+                        aria-label={reportCollapsed ? 'Expandir resumen de mapa' : 'Contraer resumen de mapa'}
+                        className="p-1 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
+                      >
+                        {reportCollapsed ? (
+                          <ChevronDown className="w-4 h-4" />
+                        ) : (
+                          <ChevronUp className="w-4 h-4" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImportReport(null)}
+                        aria-label="Cerrar resumen de mapa"
+                        className="p-1 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {!reportCollapsed && (
+                    <div className="p-3.5 space-y-3 max-h-[70vh] overflow-y-auto select-text">
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div className="rounded-lg bg-stone-900/90 border border-stone-800 px-2.5 py-1.5">
+                          <div className="text-stone-400">Versión .w3e</div>
+                          <div className="font-semibold text-stone-100">
+                            v{importReport.w3eVersion} ({importReport.w3eVersion >= 12 ? '8' : '7'}{' '}
+                            B/vértice)
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-stone-900/90 border border-stone-800 px-2.5 py-1.5">
+                          <div className="text-stone-400">Tamaño</div>
+                          <div className="font-semibold text-stone-100">
+                            {importReport.tilesWidth}×{importReport.tilesHeight} casillas (Tileset{' '}
+                            {importReport.tileset})
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </aside>
+              )}
+            </div>
+          </div>
+
+          {textureModalOpen && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Tabla JSON de texturas CC0"
+              className="absolute inset-0 z-40 flex items-center justify-center bg-black/75 p-4 pointer-events-auto"
+            >
+              <div className="w-full max-w-3xl rounded-xl bg-stone-950 border border-stone-700 shadow-2xl flex flex-col max-h-[88vh]">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-stone-800">
+                  <div>
+                    <h2 className="text-sm font-bold text-stone-50">
+                      Tabla editable de texturas CC0 (JSON)
+                    </h2>
+                    <p className="text-xs text-stone-400">
+                      Asocia cada código de 4 letras con un material CC0 procedural.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTextureModalOpen(false)}
+                    aria-label="Cerrar editor JSON de texturas"
+                    className="p-1.5 rounded-lg hover:bg-stone-800 text-stone-400 hover:text-stone-100"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 flex-1 flex flex-col gap-3 overflow-hidden">
+                  {unknownSet.size > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-fuchsia-950/70 border border-fuchsia-600/70 px-3 py-2 text-xs text-fuchsia-100">
+                      <span>
+                        Códigos desconocidos:{' '}
+                        <strong className="font-mono text-yellow-300">
+                          {Array.from(unknownSet).join(', ')}
+                        </strong>
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Array.from(unknownSet).map((code) => (
+                          <button
+                            key={code}
+                            type="button"
+                            onClick={() => handleQuickAddUnknown(code)}
+                            className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-400 text-stone-950 font-mono font-semibold text-[11px] transition"
+                          >
+                            + Asignar {code}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <textarea
+                    value={textureJsonDraft}
+                    onChange={(e) => setTextureJsonDraft(e.target.value)}
+                    spellCheck={false}
+                    aria-label="Contenido JSON de mapeo de texturas"
+                    className="flex-1 min-h-[320px] w-full rounded-lg bg-stone-900 border border-stone-700 p-3 font-mono text-xs text-stone-100 focus:outline-none focus:border-amber-500 select-text"
+                  />
+
+                  {textureJsonError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg bg-red-950/90 border border-red-700 px-3 py-2 text-xs text-red-200"
+                    >
+                      {textureJsonError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 px-4 py-3 border-t border-stone-800">
+                  <button
+                    type="button"
+                    onClick={handleResetTextureJson}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                  >
+                    Restablecer predeterminada
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTextureModalOpen(false)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-300 hover:bg-stone-800 transition"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleApplyTextureJson}
+                      className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-stone-950 transition"
+                    >
+                      Aplicar tabla
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <ModelSlotsModal
+            open={modelsModalOpen}
+            snapshot={modelsSnapshot}
+            onClose={() => setModelsModalOpen(false)}
+            onReload={async () => {
+              await controllerRef.current?.reloadModels();
+            }}
+          />
+
+          <RiggingStudioModal
+            open={riggingModalOpen}
+            onClose={() => setRiggingModalOpen(false)}
+            onSaveToCustomModels={(name, obj) => {
+              controllerRef.current?.registerCustomModel(name, obj);
+            }}
+          />
+
+          <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+            <div className="px-3.5 py-2 rounded-lg bg-stone-950/85 border border-stone-800 text-xs text-stone-300">
+              {editorSettings.category === 'navigate'
+                ? 'Arrastrar / WASD / Flechas: mover cámara • Clic en objeto: seleccionar • Rueda: zoom'
+                : editorSettings.category === 'props'
+                  ? 'Clic en terreno: colocar • Clic en objeto: seleccionar y editar escala con gizmo • Supr: eliminar'
+                  : 'Clic izq.: aplicar pincel • Clic der. / WASD / Flechas: mover cámara • Rueda: zoom'}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
+              {selectedPlacedObject && (
+                <div
+                  data-testid="selected-object-hud"
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-stone-950/92 border border-amber-500/70 text-xs text-stone-100 pointer-events-auto shadow-lg"
+                >
+                  <span className="font-semibold text-amber-300 truncate max-w-44">
+                    {selectedPlacedObject.label}
+                  </span>
+                  <span className="font-mono text-[11px] text-stone-300">
+                    Escala {(
+                      (selectedPlacedObject.scale[0] +
+                        selectedPlacedObject.scale[1] +
+                        selectedPlacedObject.scale[2]) /
+                      3
+                    ).toFixed(2)}
+                    ×
+                  </span>
+                  {editorSettings.category !== 'props' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditorSettings((prev) => ({
+                          ...prev,
+                          category: 'props',
+                          propInteractionMode: 'select',
+                        }))
+                      }
+                      className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-stone-950 font-semibold text-[11px] transition"
+                    >
+                      Editar escala
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => controllerRef.current?.selectPlacedObject(null)}
+                    aria-label="Deseleccionar objeto desde barra inferior"
+                    className="p-0.5 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {editorSettings.category !== 'navigate' && hoverInfo && (
+                <div
+                  data-testid="hover-vertex-info"
+                  className="px-3.5 py-2 rounded-lg bg-stone-950/90 border border-stone-800 text-xs font-mono text-stone-200"
+                >
+                  Vértice ({hoverInfo.vx}, {hoverInfo.vy}) • Z {hoverInfo.z} • Nivel{' '}
+                  {hoverInfo.layerHeight} • {hoverInfo.groundTextureCode}
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

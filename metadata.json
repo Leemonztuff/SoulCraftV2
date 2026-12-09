@@ -1,0 +1,8 @@
+{
+  "name": "Remix Soulcraft",
+  "description": "Imported from GitHub: Leemonztuff/Soulcraft",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

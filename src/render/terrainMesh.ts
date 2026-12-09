@@ -1,0 +1,164 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import * as THREE from 'three';
+import { RgbaImage } from '../../tools/atlasGenerator';
+import { buildGroundInstanceBatch, BuildGroundInstancesOptions } from '../terrain/blend';
+import { generateTilesetAtlases } from '../terrain/proceduralTextures';
+import { TextureMappingTable } from '../terrain/textureRegistry';
+import { TILE_SIZE, TerrainMapData } from '../terrain/types';
+import { TERRAIN_FRAGMENT_SHADER, TERRAIN_VERTEX_SHADER } from './terrainShaders';
+
+/**
+ * Triangle index layout for a unit tile quad:
+ * 0: BL (0,0), 1: BR (1,0), 2: TL (0,1), 3: TR (1,1)
+ * Diagonal runs from TL (2) to BR (1).
+ */
+export const TILE_QUAD_INDICES = [2, 0, 1, 2, 1, 3] as const;
+
+export function createTileQuadGeometry(): THREE.BufferGeometry {
+  const geometry = new THREE.BufferGeometry();
+  const positions = new Float32Array([
+    0, 0, 0, // 0: BL
+    1, 0, 0, // 1: BR
+    0, 1, 0, // 2: TL
+    1, 1, 0, // 3: TR
+  ]);
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setIndex(Array.from(TILE_QUAD_INDICES));
+  return geometry;
+}
+
+export function createTerrainDataArrayTexture(
+  atlases: RgbaImage[],
+  atlasWidth: number,
+  atlasHeight: number
+): THREE.DataArrayTexture {
+  const depth = Math.max(1, atlases.length);
+  const layerByteSize = atlasWidth * atlasHeight * 4;
+  const stacked = new Uint8Array(layerByteSize * depth);
+
+  for (let i = 0; i < atlases.length; i++) {
+    stacked.set(atlases[i].data, i * layerByteSize);
+  }
+
+  const texture = new THREE.DataArrayTexture(stacked, atlasWidth, atlasHeight, depth);
+  texture.format = THREE.RGBAFormat;
+  texture.type = THREE.UnsignedByteType;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.generateMipmaps = false;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export interface InstancedGroundResult {
+  mesh: THREE.InstancedMesh;
+  material: THREE.ShaderMaterial;
+  textureArray: THREE.DataArrayTexture;
+  tileCount: number;
+  dispose: () => void;
+}
+
+export interface CreateInstancedGroundOptions extends BuildGroundInstancesOptions {
+  tileResolution?: number;
+  extended8x4?: boolean;
+  showGrid?: boolean;
+  wireframe?: boolean;
+  textureTable?: TextureMappingTable;
+  cachedTextureArray?: THREE.DataArrayTexture;
+  cachedAtlasSize?: { width: number; height: number };
+}
+
+export function createInstancedGroundMesh(
+  map: TerrainMapData,
+  options: CreateInstancedGroundOptions = {}
+): InstancedGroundResult {
+  const tileResolution =
+    options.tileResolution ?? (map.groundTextures.length > 16 ? 64 : 128);
+  const extended8x4 = options.extended8x4 ?? false;
+
+  let textureArray: THREE.DataArrayTexture;
+  let atlasWidth: number;
+  let atlasHeight: number;
+  let ownsTextureArray = true;
+
+  if (options.cachedTextureArray && options.cachedAtlasSize) {
+    textureArray = options.cachedTextureArray;
+    atlasWidth = options.cachedAtlasSize.width;
+    atlasHeight = options.cachedAtlasSize.height;
+    ownsTextureArray = false;
+  } else {
+    const generated = generateTilesetAtlases(map.groundTextures, {
+      tileSize: tileResolution,
+      extended8x4,
+      textureTable: options.textureTable,
+    });
+    atlasWidth = generated.atlasWidth;
+    atlasHeight = generated.atlasHeight;
+    textureArray = createTerrainDataArrayTexture(generated.atlases, atlasWidth, atlasHeight);
+  }
+
+  const batch = buildGroundInstanceBatch(map, {
+    blightTextureIndex: options.blightTextureIndex ?? map.groundTextures.length,
+    cliffGroundTextureMap: options.cliffGroundTextureMap,
+    extendedAtlas: extended8x4,
+    excludedTiles: options.excludedTiles,
+  });
+
+  const geometry = createTileQuadGeometry();
+  geometry.setAttribute('aTileCoord', new THREE.InstancedBufferAttribute(batch.tileCoords, 2));
+  geometry.setAttribute('aCornerHeights', new THREE.InstancedBufferAttribute(batch.cornerHeights, 4));
+  geometry.setAttribute('aTexLayers', new THREE.InstancedBufferAttribute(batch.texLayers, 4));
+  geometry.setAttribute('aTexVariants', new THREE.InstancedBufferAttribute(batch.texVariants, 4));
+  geometry.setAttribute('aCornerEdgeMask', new THREE.InstancedBufferAttribute(batch.cornerEdgeMask, 4));
+
+  const material = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: TERRAIN_VERTEX_SHADER,
+    fragmentShader: TERRAIN_FRAGMENT_SHADER,
+    wireframe: Boolean(options.wireframe),
+    uniforms: {
+      uTileSize: { value: TILE_SIZE },
+      uMapOffset: { value: new THREE.Vector2(map.offsetX, map.offsetY) },
+      uTerrainAtlasArray: { value: textureArray },
+      uAtlasSize: { value: new THREE.Vector2(atlasWidth, atlasHeight) },
+      uAtlasCols: { value: extended8x4 ? 8.0 : 4.0 },
+      uShowGrid: { value: options.showGrid ? 1.0 : 0.0 },
+      uWireframeTint: { value: options.wireframe ? 1.0 : 0.0 },
+      uSunDirection: { value: new THREE.Vector3(0.45, -0.55, 0.72).normalize() },
+      uSunColor: { value: new THREE.Color('#fff1d6') },
+      uSkyColor: { value: new THREE.Color('#9ec4e8') },
+      uGroundAmbientColor: { value: new THREE.Color('#5a5042') },
+    },
+  });
+
+  const mesh = new THREE.InstancedMesh(geometry, material, Math.max(1, batch.tileCount));
+  mesh.count = batch.tileCount;
+  mesh.frustumCulled = false;
+
+  const identity = new THREE.Matrix4();
+  for (let i = 0; i < batch.tileCount; i++) {
+    mesh.setMatrixAt(i, identity);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+
+  return {
+    mesh,
+    material,
+    textureArray,
+    tileCount: batch.tileCount,
+    dispose: () => {
+      geometry.dispose();
+      material.dispose();
+      if (ownsTextureArray) {
+        textureArray.dispose();
+      }
+    },
+  };
+}

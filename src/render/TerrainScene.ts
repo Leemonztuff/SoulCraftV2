@@ -1,0 +1,1713 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import {
+  applyEditorBrush,
+  cloneVertices,
+  createStrokeContext,
+} from '../editor/brush';
+import { createProceduralPropMesh, loadCustom3DModelFile } from '../editor/modelLoader';
+import { importModZipArchive } from '../editor/zipModImporter';
+import { raycastTerrainMap } from '../editor/raycast';
+import {
+  BrushStrokeContext,
+  EditorBrushSettings,
+  GizmoTransformMode,
+  PlacedObjectSummary,
+} from '../editor/types';
+import { disposeObject3DResources, normalizeModelToSlot } from '../models/modelNormalizer';
+import { ModelSlotRegistry } from '../models/modelRegistry';
+import { ModelCategory, ModelLoadSource, ModelRegistrySnapshot } from '../models/types';
+import { analyzeCliffsAndRamps } from '../terrain/cliffs';
+import { getVertexGroundZ } from '../terrain/grid';
+import { TextureMappingTable } from '../terrain/textureRegistry';
+import { TILE_SIZE, TerrainMapData, TerrainVertex } from '../terrain/types';
+import { ImportedMapExtras } from '../terrain/w3xLoader';
+import { W3ICameraBounds } from '../terrain/w3xParsers';
+import { BrushCursorOverlay } from './brushCursor';
+import { CliffAndRampRenderGroup, createCliffAndRampRenderGroup } from './cliffGeometry';
+import { SelectionVisualOverlay } from './selectionFeedback';
+import { createInstancedGroundMesh, InstancedGroundResult } from './terrainMesh';
+import { createInstancedWaterMesh, InstancedWaterResult } from './waterMesh';
+import {
+  W3xOverlayOptions,
+  W3xOverlayRenderResult,
+  createW3xOverlayGroup,
+} from './w3xOverlay';
+import { GameWorldLayer } from './GameWorldLayer';
+import { WORLD_MAPS, isWorldPositionWalkable, sampleTerrainWorldZ } from '../game/maps';
+import { AppScreenMode, GameState, MapId, MapPropPlacement } from '../game/types';
+
+export interface TerrainSceneStats {
+  tileCount: number;
+  cliffCount: number;
+  rampCount: number;
+  waterTileCount: number;
+  shallowWaterCount: number;
+  deepWaterCount: number;
+  drawCalls: number;
+  fps: number;
+  isSoftwareGl: boolean;
+}
+
+export interface HoverVertexInfo {
+  vx: number;
+  vy: number;
+  z: number;
+  layerHeight: number;
+  groundTextureCode: string;
+  isWater: boolean;
+  isRamp: boolean;
+  isBlight: boolean;
+}
+
+function detectSoftwareWebGL(): boolean {
+  if (typeof document === 'undefined') return false;
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl2');
+  if (!gl) return true;
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+  const gpu = String(gl.getParameter(param));
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+}
+
+const DEFAULT_EDITOR_SETTINGS: EditorBrushSettings = {
+  category: 'navigate',
+  size: 3,
+  shape: 'circle',
+  strength: 4,
+  textureIndex: 0,
+  cliffTextureIndex: 0,
+  cliffMode: 'increase_1',
+  heightMode: 'raise',
+  flagMode: 'blight_add',
+  selectedPropTemplateId: 'slot:casa_01',
+  selectedPlayerIndex: 0,
+  propInteractionMode: 'place',
+  gizmoMode: 'scale',
+};
+
+interface PlacedObjectRecord {
+  id: string;
+  label: string;
+  slotName: string | null;
+  customName: string | null;
+  proceduralId: string | null;
+  categoria: ModelCategory | 'custom';
+  source: ModelLoadSource | 'custom';
+  player: number;
+  worldX: number;
+  worldY: number;
+  worldZ: number;
+  rotationZ: number;
+  scale: [number, number, number];
+  object: THREE.Object3D;
+  disposables: Array<{ dispose: () => void }>;
+}
+
+const MIN_PLACED_SCALE = 0.15;
+const MAX_PLACED_SCALE = 5.0;
+
+export class TerrainSceneController {
+  private readonly container: HTMLElement;
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly isSoftwareGl: boolean;
+  private readonly onStats?: (stats: TerrainSceneStats) => void;
+  private readonly onStrokeCommitted?: (
+    beforeVertices: TerrainVertex[],
+    settings: EditorBrushSettings
+  ) => void;
+  private readonly onHoverVertex?: (info: HoverVertexInfo | null) => void;
+  private readonly onCustomModelsChanged?: (names: string[]) => void;
+  private readonly onModelsSnapshot?: (snapshot: ModelRegistrySnapshot) => void;
+  private readonly onSelectedPlacedObjectChange?: (selected: PlacedObjectSummary | null) => void;
+
+  private readonly modelRegistry = new ModelSlotRegistry();
+  private readonly unsubscribeModels: () => void;
+  private sceneEnvironmentTex: THREE.Texture | null = null;
+  private placedPropsGroup = new THREE.Group();
+  private placedObjectRecords: PlacedObjectRecord[] = [];
+  private placedCounter = 0;
+  private selectedPlacedId: string | null = null;
+  private readonly selectionFeedback = new SelectionVisualOverlay();
+  private readonly transformControls: TransformControls;
+  private readonly raycaster = new THREE.Raycaster();
+  private isGizmoDragging = false;
+  private customModelTemplates = new Map<string, THREE.Object3D>();
+  private customModelNames: string[] = [];
+
+  private currentMap: TerrainMapData;
+  private currentExtras: ImportedMapExtras | null = null;
+  private currentTextureTable: TextureMappingTable | undefined;
+  private currentShowGrid = false;
+  private currentWireframe = false;
+  private currentExtended8x4 = false;
+
+  private overlayOptions: W3xOverlayOptions = {
+    showMarkers: true,
+    showPathability: false,
+    showCameraBounds: true,
+  };
+
+  private editorSettings: EditorBrushSettings = { ...DEFAULT_EDITOR_SETTINGS };
+  private brushCursor = new BrushCursorOverlay();
+  private hoverVx: number | null = null;
+  private hoverVy: number | null = null;
+
+  private activeStroke: BrushStrokeContext | null = null;
+  private strokeBeforeVertices: TerrainVertex[] | null = null;
+  private lastPaintedVx = -1;
+  private lastPaintedVy = -1;
+
+  // Cached procedural texture arrays so brush strokes only rebuild geometry buffers
+  private cachedGroundTexKey = '';
+  private cachedGroundTexArray: THREE.DataArrayTexture | null = null;
+  private cachedGroundAtlasSize: { width: number; height: number } | null = null;
+  private cachedCliffTexKey = '';
+  private cachedCliffTexArray: THREE.DataArrayTexture | null = null;
+
+  private groundResult: InstancedGroundResult | null = null;
+  private cliffResult: CliffAndRampRenderGroup | null = null;
+  private waterResult: InstancedWaterResult | null = null;
+  private overlayResult: W3xOverlayRenderResult | null = null;
+
+  private readonly animStartTime = performance.now();
+  private targetX = 0;
+  private targetY = 0;
+  private cameraDistance = 1650;
+  private cameraPitchDeg = 56;
+
+  private keysHeld = new Set<string>();
+  private isPanning = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+
+  private frameId = 0;
+  private disposed = false;
+  private renderBusy = false;
+  private renderDirty = false;
+  private lastStatsTime = performance.now();
+  private framesSinceStats = 0;
+  private currentFps = 0;
+
+  private appMode: AppScreenMode = 'title';
+  private editorPreviewMapId: MapId | null = null;
+  private gameWorldLayer: GameWorldLayer;
+  private gameStateSnapshot: GameState | null = null;
+  private virtualJoyX = 0;
+  private virtualJoyY = 0;
+  private lastTickTime = performance.now();
+  private readonly onGamePlayerStep?: (
+    nextX: number,
+    nextY: number,
+    facingRad: number,
+    distanceMoved: number
+  ) => void;
+  private readonly onGameObjectClicked?: (interactId: string) => void;
+
+  constructor(
+    container: HTMLElement,
+    initialMap: TerrainMapData,
+    options?: {
+      onStats?: (stats: TerrainSceneStats) => void;
+      onStrokeCommitted?: (
+        beforeVertices: TerrainVertex[],
+        settings: EditorBrushSettings
+      ) => void;
+      onHoverVertex?: (info: HoverVertexInfo | null) => void;
+      onCustomModelsChanged?: (names: string[]) => void;
+      onModelsSnapshot?: (snapshot: ModelRegistrySnapshot) => void;
+      onSelectedPlacedObjectChange?: (selected: PlacedObjectSummary | null) => void;
+      showGrid?: boolean;
+      wireframe?: boolean;
+      textureTable?: TextureMappingTable;
+      extras?: ImportedMapExtras | null;
+      overlayOptions?: W3xOverlayOptions;
+      editorSettings?: EditorBrushSettings;
+      appMode?: AppScreenMode;
+      gameState?: GameState;
+      onGamePlayerStep?: (
+        nextX: number,
+        nextY: number,
+        facingRad: number,
+        distanceMoved: number
+      ) => void;
+      onGameObjectClicked?: (interactId: string) => void;
+    }
+  ) {
+    this.container = container;
+    this.onStats = options?.onStats;
+    this.onStrokeCommitted = options?.onStrokeCommitted;
+    this.onHoverVertex = options?.onHoverVertex;
+    this.onModelsSnapshot = options?.onModelsSnapshot;
+    this.onSelectedPlacedObjectChange = options?.onSelectedPlacedObjectChange;
+    this.onGamePlayerStep = options?.onGamePlayerStep;
+    this.onGameObjectClicked = options?.onGameObjectClicked;
+    this.isSoftwareGl = detectSoftwareWebGL();
+    this.currentMap = initialMap;
+    this.currentTextureTable = options?.textureTable;
+    this.currentShowGrid = options?.showGrid ?? false;
+    this.currentWireframe = options?.wireframe ?? false;
+    this.appMode = options?.appMode ?? 'title';
+    this.gameStateSnapshot = options?.gameState ?? null;
+
+    if (options?.overlayOptions) {
+      this.overlayOptions = { ...options.overlayOptions };
+    }
+    if (options?.editorSettings) {
+      this.editorSettings = { ...options.editorSettings };
+    }
+    if (options?.onCustomModelsChanged) {
+      this.onCustomModelsChanged = options.onCustomModelsChanged;
+    }
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+    );
+
+    const width = Math.max(1, container.clientWidth);
+    const height = Math.max(1, container.clientHeight);
+    this.renderer.setSize(width, height);
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#141a21');
+    this.scene.fog = new THREE.Fog('#141a21', 4200, 14000);
+
+    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+    this.sceneEnvironmentTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = this.sceneEnvironmentTex;
+    pmremGenerator.dispose();
+
+    const hemiLight = new THREE.HemisphereLight('#d6ecff', '#584e42', 0.95);
+    const dirLight = new THREE.DirectionalLight('#fff2d6', 1.35);
+    dirLight.position.set(450, -550, 720);
+    this.scene.add(hemiLight, dirLight);
+
+    this.scene.add(this.brushCursor.group);
+    this.scene.add(this.placedPropsGroup);
+    this.scene.add(this.selectionFeedback.group);
+
+    this.gameWorldLayer = new GameWorldLayer(this.modelRegistry, (name) =>
+      this.customModelTemplates.get(name)
+    );
+    this.gameWorldLayer.group.visible = this.appMode !== 'editor';
+    this.scene.add(this.gameWorldLayer.group);
+
+    this.camera = new THREE.PerspectiveCamera(45, width / height, 20, 26000);
+    this.camera.up.set(0, 0, 1);
+    this.updateCameraTransform();
+
+    this.transformControls = new TransformControls(this.camera, this.renderer.domElement);
+    this.transformControls.setMode(this.editorSettings.gizmoMode ?? 'scale');
+    this.transformControls.setSize(0.95);
+    this.transformControls.enabled = false;
+    this.transformControls.getHelper().visible = false;
+    this.transformControls.addEventListener('dragging-changed', (event) => {
+      this.isGizmoDragging = Boolean((event as { value?: boolean }).value);
+      if (!this.isGizmoDragging) {
+        this.emitSelectedPlacedObject();
+      }
+      this.requestRender();
+    });
+    this.transformControls.addEventListener('objectChange', () => {
+      this.handleGizmoObjectChange();
+    });
+    this.scene.add(this.transformControls.getHelper());
+
+    this.unsubscribeModels = this.modelRegistry.subscribe((snapshot) => {
+      if (this.disposed) return;
+      this.onModelsSnapshot?.(snapshot);
+      this.refreshPlacedPropsFromRegistry();
+      this.gameWorldLayer.rebuildMapProps();
+      if (this.currentExtras) {
+        this.rebuildOverlay();
+      }
+      this.requestRender();
+    });
+    this.onModelsSnapshot?.(this.modelRegistry.getSnapshot());
+    void this.modelRegistry.initialize({ preload: true });
+
+    this.setMap(initialMap, {
+      showGrid: this.currentShowGrid,
+      wireframe: this.currentWireframe,
+      textureTable: options?.textureTable,
+      extras: options?.extras ?? null,
+    });
+
+    if (this.gameStateSnapshot) {
+      this.gameWorldLayer.syncFromGameState(this.gameStateSnapshot, 0, false);
+      this.snapCameraToGameMode();
+    }
+
+    this.bindEvents();
+    this.requestRender();
+  }
+
+  private snapCameraToGameMode(): void {
+    if (!this.gameStateSnapshot) return;
+    if (this.appMode === 'title') {
+      this.targetX = 0;
+      this.targetY = -120;
+      this.cameraDistance = 1350;
+      this.cameraPitchDeg = 38;
+    } else if (this.appMode === 'playing' || this.appMode === 'paused') {
+      this.targetX = this.gameStateSnapshot.player.worldX;
+      this.targetY = this.gameStateSnapshot.player.worldY + 40;
+      this.cameraDistance = 1080;
+      this.cameraPitchDeg = 46;
+    }
+    this.updateCameraTransform();
+  }
+
+  public setAppMode(mode: AppScreenMode): void {
+    const prevMode = this.appMode;
+    this.appMode = mode;
+    this.keysHeld.clear();
+    this.virtualJoyX = 0;
+    this.virtualJoyY = 0;
+    this.isPanning = false;
+
+    const isEditor = mode === 'editor';
+    this.placedPropsGroup.visible = isEditor;
+    this.brushCursor.group.visible = isEditor;
+    this.gameWorldLayer.setEditorPreview(
+      isEditor,
+      this.editorPreviewMapId,
+      this.gameStateSnapshot?.player.mapId ?? null
+    );
+    if (!isEditor) {
+      this.selectPlacedObject(null);
+      if (this.gameStateSnapshot) {
+        this.gameWorldLayer.syncFromGameState(
+          this.gameStateSnapshot,
+          (performance.now() - this.animStartTime) * 0.001,
+          false
+        );
+      }
+      if (prevMode === 'editor' || mode === 'title' || prevMode === 'title') {
+        this.snapCameraToGameMode();
+      }
+    } else {
+      this.frameCameraToBounds(this.currentExtras?.w3i?.cameraBounds);
+    }
+    this.requestRender();
+  }
+
+  public setEditorGameMapPreview(mapId: MapId | null): void {
+    this.editorPreviewMapId = mapId;
+    this.gameWorldLayer.setEditorPreview(
+      this.appMode === 'editor',
+      mapId,
+      this.gameStateSnapshot?.player.mapId ?? null
+    );
+    this.requestRender();
+  }
+
+  public setGameStateSnapshot(state: GameState): void {
+    const prevMapId = this.gameStateSnapshot?.player.mapId;
+    this.gameStateSnapshot = state;
+    this.gameWorldLayer.syncFromGameState(
+      state,
+      (performance.now() - this.animStartTime) * 0.001,
+      false
+    );
+    if (prevMapId !== state.player.mapId && this.appMode !== 'editor') {
+      this.snapCameraToGameMode();
+    }
+    this.requestRender();
+  }
+
+  public setVirtualJoystick(vx: number, vy: number): void {
+    this.virtualJoyX = vx;
+    this.virtualJoyY = vy;
+    if (vx !== 0 || vy !== 0) {
+      this.requestRender();
+    }
+  }
+
+  private updateCameraTransform(): void {
+    const pitchRad = THREE.MathUtils.degToRad(this.cameraPitchDeg);
+    const horizDist = Math.cos(pitchRad) * this.cameraDistance;
+    const vertDist = Math.sin(pitchRad) * this.cameraDistance;
+
+    this.camera.position.set(this.targetX, this.targetY - horizDist, vertDist);
+    this.camera.lookAt(this.targetX, this.targetY, 0);
+    this.camera.updateMatrixWorld();
+  }
+
+  private rebuildOverlay(): void {
+    if (this.overlayResult) {
+      this.scene.remove(this.overlayResult.group);
+      this.overlayResult.dispose();
+      this.overlayResult = null;
+    }
+
+    if (this.currentExtras) {
+      this.overlayResult = createW3xOverlayGroup(
+        this.currentMap,
+        this.currentExtras,
+        this.overlayOptions,
+        this.modelRegistry
+      );
+      this.scene.add(this.overlayResult.group);
+    }
+  }
+
+  private disposeMeshesOnly(): void {
+    if (this.waterResult) {
+      this.scene.remove(this.waterResult.mesh);
+      this.waterResult.dispose();
+      this.waterResult = null;
+    }
+
+    if (this.cliffResult) {
+      this.scene.remove(this.cliffResult.group);
+      this.cliffResult.dispose();
+      this.cliffResult = null;
+    }
+
+    if (this.groundResult) {
+      this.scene.remove(this.groundResult.mesh);
+      this.groundResult.dispose();
+      this.groundResult = null;
+    }
+  }
+
+  private invalidateTextureCaches(): void {
+    if (this.cachedGroundTexArray) {
+      this.cachedGroundTexArray.dispose();
+      this.cachedGroundTexArray = null;
+      this.cachedGroundAtlasSize = null;
+      this.cachedGroundTexKey = '';
+    }
+    if (this.cachedCliffTexArray) {
+      this.cachedCliffTexArray.dispose();
+      this.cachedCliffTexArray = null;
+      this.cachedCliffTexKey = '';
+    }
+  }
+
+  private buildTerrainMeshes(preserveCachedTextures: boolean): void {
+    const map = this.currentMap;
+    const groundKey = `${map.groundTextures.join(',')}:${map.groundTextures.length > 16 ? 64 : 128}:${this.currentExtended8x4 ? 1 : 0}`;
+    const cliffKey = map.cliffTextures.join(',');
+
+    if (!preserveCachedTextures || groundKey !== this.cachedGroundTexKey) {
+      if (this.cachedGroundTexArray) {
+        this.cachedGroundTexArray.dispose();
+        this.cachedGroundTexArray = null;
+        this.cachedGroundAtlasSize = null;
+      }
+      this.cachedGroundTexKey = groundKey;
+    }
+
+    if (!preserveCachedTextures || cliffKey !== this.cachedCliffTexKey) {
+      if (this.cachedCliffTexArray) {
+        this.cachedCliffTexArray.dispose();
+        this.cachedCliffTexArray = null;
+      }
+      this.cachedCliffTexKey = cliffKey;
+    }
+
+    this.disposeMeshesOnly();
+
+    const layout = analyzeCliffsAndRamps(map);
+
+    const hasGroundCache = Boolean(this.cachedGroundTexArray && this.cachedGroundAtlasSize);
+    this.groundResult = createInstancedGroundMesh(map, {
+      showGrid: this.currentShowGrid,
+      wireframe: this.currentWireframe,
+      extended8x4: this.currentExtended8x4,
+      excludedTiles: layout.excludedGroundTiles,
+      textureTable: this.currentTextureTable,
+      cachedTextureArray: hasGroundCache ? this.cachedGroundTexArray! : undefined,
+      cachedAtlasSize: hasGroundCache ? this.cachedGroundAtlasSize! : undefined,
+    });
+
+    if (!hasGroundCache) {
+      this.cachedGroundTexArray = this.groundResult.textureArray;
+      const atlasSizeUniform = this.groundResult.material.uniforms.uAtlasSize.value as THREE.Vector2;
+      this.cachedGroundAtlasSize = { width: atlasSizeUniform.x, height: atlasSizeUniform.y };
+      // Transfer ownership to scene cache by preventing double-dispose until cache invalidated:
+      const originalDispose = this.groundResult.dispose;
+      const texRef = this.groundResult.textureArray;
+      this.groundResult.dispose = () => {
+        if (this.cachedGroundTexArray === texRef) {
+          // Keep cached TextureArray alive across geometry rebuilds; manually dispose geometry/material
+          this.groundResult?.mesh.geometry.dispose();
+          this.groundResult?.material.dispose();
+        } else {
+          originalDispose();
+        }
+      };
+    }
+    this.scene.add(this.groundResult.mesh);
+
+    const hasCliffCache = Boolean(this.cachedCliffTexArray);
+    this.cliffResult = createCliffAndRampRenderGroup(
+      map,
+      layout,
+      this.groundResult.textureArray,
+      {
+        showGrid: this.currentShowGrid,
+        wireframe: this.currentWireframe,
+        groundCapLayer: 0,
+        textureTable: this.currentTextureTable,
+        cachedCliffRockArray: hasCliffCache ? this.cachedCliffTexArray! : undefined,
+      }
+    );
+
+    if (!hasCliffCache) {
+      this.cachedCliffTexArray = this.cliffResult.cliffRockArray;
+      const cliffTexRef = this.cliffResult.cliffRockArray;
+      const origCliffDispose = this.cliffResult.dispose;
+      this.cliffResult.dispose = () => {
+        if (this.cachedCliffTexArray === cliffTexRef) {
+          // Dispose geometries & material only; keep cached cliff array
+          for (const child of this.cliffResult?.group.children ?? []) {
+            if (child instanceof THREE.Mesh) {
+              child.geometry.dispose();
+            }
+          }
+          this.cliffResult?.material.dispose();
+        } else {
+          origCliffDispose();
+        }
+      };
+    }
+    this.scene.add(this.cliffResult.group);
+
+    this.waterResult = createInstancedWaterMesh(map, {
+      showGrid: this.currentShowGrid,
+      wireframe: this.currentWireframe,
+    });
+    this.scene.add(this.waterResult.mesh);
+  }
+
+  public setMap(
+    map: TerrainMapData,
+    options?: {
+      showGrid?: boolean;
+      wireframe?: boolean;
+      extended8x4?: boolean;
+      textureTable?: TextureMappingTable;
+      extras?: ImportedMapExtras | null;
+      frameCamera?: boolean;
+    }
+  ): void {
+    const tableChanged =
+      options?.textureTable !== undefined && options.textureTable !== this.currentTextureTable;
+
+    this.currentMap = map;
+    if (options?.showGrid !== undefined) this.currentShowGrid = options.showGrid;
+    if (options?.wireframe !== undefined) this.currentWireframe = options.wireframe;
+    if (options?.extended8x4 !== undefined) this.currentExtended8x4 = options.extended8x4;
+    if (options?.textureTable !== undefined) this.currentTextureTable = options.textureTable;
+    if (options && 'extras' in options) {
+      this.currentExtras = options.extras ?? null;
+    }
+
+    this.buildTerrainMeshes(!tableChanged);
+    this.rebuildOverlay();
+    this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
+
+    if (options?.frameCamera) {
+      this.frameCameraToBounds(this.currentExtras?.w3i?.cameraBounds);
+    }
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+    this.requestRender();
+  }
+
+  /**
+   * Rebuilds terrain ground, cliff, ramp, and water geometry instantaneously after
+   * brush edits or undo/redo while reusing cached texture arrays.
+   */
+  public refreshTerrainGeometry(): void {
+    this.buildTerrainMeshes(true);
+    this.rebuildOverlay();
+    for (const rec of this.placedObjectRecords) {
+      rec.worldZ = sampleTerrainWorldZ(this.currentMap, rec.worldX, rec.worldY);
+      rec.object.position.z = rec.worldZ;
+    }
+    const sel = this.getSelectedPlacedRecord();
+    if (sel) {
+      this.selectionFeedback.update(sel.object);
+    }
+    this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
+    this.emitHoverInfo();
+    this.requestRender();
+  }
+
+  public loadPlacedProps(props: MapPropPlacement[]): void {
+    this.selectPlacedObject(null);
+    for (const rec of this.placedObjectRecords) {
+      this.placedPropsGroup.remove(rec.object);
+      for (const d of rec.disposables) d.dispose();
+    }
+    this.placedObjectRecords = [];
+
+    for (const p of props) {
+      const id = `placed_${++this.placedCounter}`;
+      const player = p.player ?? 0;
+      const worldZ = sampleTerrainWorldZ(this.currentMap, p.worldX, p.worldY);
+      const rotationZ = THREE.MathUtils.degToRad(p.rotationDeg);
+      const baseScale = p.scale || 1;
+      const [sx, sy, sz] = p.scaleXYZ ?? [baseScale, baseScale, baseScale];
+
+      if (p.slotName) {
+        const inst = this.modelRegistry.instantiateSlotObject(p.slotName, { player });
+        const def = this.modelRegistry.getSlotDefinition(p.slotName);
+        inst.object.position.set(p.worldX, p.worldY, worldZ);
+        inst.object.rotation.set(0, 0, rotationZ);
+        inst.object.scale.set(sx, sy, sz);
+        inst.object.userData.placedObjectId = id;
+        this.placedPropsGroup.add(inst.object);
+        this.placedObjectRecords.push({
+          id,
+          label: def.etiqueta ?? p.slotName,
+          slotName: p.slotName,
+          customName: null,
+          proceduralId: null,
+          categoria: inst.categoria,
+          source: inst.source,
+          player,
+          worldX: p.worldX,
+          worldY: p.worldY,
+          worldZ,
+          rotationZ,
+          scale: [sx, sy, sz],
+          object: inst.object,
+          disposables: inst.disposables,
+        });
+      } else {
+        const customName = p.customName ?? null;
+        const proceduralId = p.proceduralId ?? null;
+        let propObj: THREE.Object3D;
+        let disposables: Array<{ dispose: () => void }> = [];
+        let label = customName ?? proceduralId ?? 'Prop';
+        let categoria: ModelCategory | 'custom' = 'custom';
+        let source: ModelLoadSource | 'custom' = 'custom';
+
+        if (customName) {
+          const tmpl = this.customModelTemplates.get(customName);
+          if (tmpl) {
+            propObj = tmpl.clone();
+          } else {
+            propObj = createProceduralPropMesh('human_house');
+            disposables = [{ dispose: () => disposeObject3DResources(propObj) }];
+          }
+        } else {
+          const procId = proceduralId ?? 'human_house';
+          label = procId;
+          categoria = 'prop';
+          source = 'generado';
+          propObj = createProceduralPropMesh(procId);
+          disposables = [{ dispose: () => disposeObject3DResources(propObj) }];
+        }
+
+        propObj.position.set(p.worldX, p.worldY, worldZ);
+        propObj.rotation.set(0, 0, rotationZ);
+        propObj.scale.set(sx, sy, sz);
+        propObj.userData.placedObjectId = id;
+        this.placedPropsGroup.add(propObj);
+        this.placedObjectRecords.push({
+          id,
+          label,
+          slotName: null,
+          customName,
+          proceduralId,
+          categoria,
+          source,
+          player,
+          worldX: p.worldX,
+          worldY: p.worldY,
+          worldZ,
+          rotationZ,
+          scale: [sx, sy, sz],
+          object: propObj,
+          disposables,
+        });
+      }
+    }
+    this.requestRender();
+  }
+
+  public exportPlacedProps(): MapPropPlacement[] {
+    const out: MapPropPlacement[] = [];
+    for (const rec of this.placedObjectRecords) {
+      if (!rec.slotName && !rec.customName && !rec.proceduralId) continue;
+      const sx = Number(rec.scale[0].toFixed(2));
+      const sy = Number(rec.scale[1].toFixed(2));
+      const sz = Number(rec.scale[2].toFixed(2));
+      out.push({
+        slotName: rec.slotName,
+        customName: rec.customName ?? undefined,
+        proceduralId: rec.proceduralId ?? undefined,
+        worldX: Math.round(rec.worldX),
+        worldY: Math.round(rec.worldY),
+        rotationDeg: Math.round(THREE.MathUtils.radToDeg(rec.rotationZ)),
+        scale: sx,
+        scaleXYZ: [sx, sy, sz],
+        player: rec.player,
+      });
+    }
+    return out;
+  }
+
+  public getSelectedPropTemplateId(): string {
+    return this.editorSettings.selectedPropTemplateId ?? 'slot:casa_01';
+  }
+
+  public async reloadModels(): Promise<ModelRegistrySnapshot> {
+    return await this.modelRegistry.reload();
+  }
+
+  private refreshPlacedPropsFromRegistry(): void {
+    for (const rec of this.placedObjectRecords) {
+      if (!rec.slotName) continue;
+      const isSelected = rec.id === this.selectedPlacedId;
+      if (isSelected) {
+        this.transformControls.detach();
+      }
+      this.placedPropsGroup.remove(rec.object);
+      for (const d of rec.disposables) d.dispose();
+      const inst = this.modelRegistry.instantiateSlotObject(rec.slotName, {
+        player: rec.player,
+      });
+      const def = this.modelRegistry.getSlotDefinition(rec.slotName);
+      inst.object.position.set(rec.worldX, rec.worldY, rec.worldZ);
+      inst.object.rotation.set(0, 0, rec.rotationZ);
+      inst.object.scale.set(rec.scale[0], rec.scale[1], rec.scale[2]);
+      inst.object.userData.placedObjectId = rec.id;
+      this.placedPropsGroup.add(inst.object);
+      rec.object = inst.object;
+      rec.disposables = inst.disposables;
+      rec.source = inst.source;
+      rec.categoria = inst.categoria;
+      rec.label = def.etiqueta ?? rec.slotName;
+
+      if (isSelected) {
+        this.syncSelectionGizmoVisibility(rec);
+        this.emitSelectedPlacedObject();
+      }
+    }
+  }
+
+  private getSelectedPlacedRecord(): PlacedObjectRecord | null {
+    if (!this.selectedPlacedId) return null;
+    return this.placedObjectRecords.find((r) => r.id === this.selectedPlacedId) ?? null;
+  }
+
+  private isGizmoAllowedInCurrentCategory(): boolean {
+    return (
+      this.editorSettings.category === 'props' ||
+      this.editorSettings.category === 'navigate'
+    );
+  }
+
+  private syncSelectionGizmoVisibility(rec: PlacedObjectRecord | null): void {
+    if (!rec) {
+      this.transformControls.detach();
+      this.transformControls.enabled = false;
+      this.transformControls.getHelper().visible = false;
+      this.selectionFeedback.update(null);
+      return;
+    }
+
+    if (!this.isGizmoAllowedInCurrentCategory()) {
+      this.transformControls.detach();
+      this.transformControls.enabled = false;
+      this.transformControls.getHelper().visible = false;
+      this.selectionFeedback.update(null);
+      return;
+    }
+
+    this.transformControls.setMode((this.editorSettings.gizmoMode ?? 'scale') as GizmoTransformMode);
+    this.transformControls.attach(rec.object);
+    this.transformControls.enabled = true;
+    this.transformControls.getHelper().visible = true;
+    this.selectionFeedback.update(rec.object);
+  }
+
+  private buildPlacedObjectSummary(rec: PlacedObjectRecord): PlacedObjectSummary {
+    const rotDegRaw = THREE.MathUtils.radToDeg(rec.rotationZ) % 360;
+    const normalizedDeg = rotDegRaw > 180 ? rotDegRaw - 360 : rotDegRaw < -180 ? rotDegRaw + 360 : rotDegRaw;
+    return {
+      id: rec.id,
+      label: rec.label,
+      slotName: rec.slotName,
+      categoria: rec.categoria,
+      source: rec.source,
+      player: rec.player,
+      scale: [rec.scale[0], rec.scale[1], rec.scale[2]],
+      rotationDeg: Math.round(normalizedDeg),
+      worldX: Math.round(rec.worldX),
+      worldY: Math.round(rec.worldY),
+      worldZ: Math.round(rec.worldZ),
+    };
+  }
+
+  private emitSelectedPlacedObject(): void {
+    const rec = this.getSelectedPlacedRecord();
+    this.onSelectedPlacedObjectChange?.(rec ? this.buildPlacedObjectSummary(rec) : null);
+  }
+
+  private handleGizmoObjectChange(): void {
+    const rec = this.getSelectedPlacedRecord();
+    if (!rec) return;
+
+    const sx = THREE.MathUtils.clamp(rec.object.scale.x, MIN_PLACED_SCALE, MAX_PLACED_SCALE);
+    const sy = THREE.MathUtils.clamp(rec.object.scale.y, MIN_PLACED_SCALE, MAX_PLACED_SCALE);
+    const sz = THREE.MathUtils.clamp(rec.object.scale.z, MIN_PLACED_SCALE, MAX_PLACED_SCALE);
+    rec.object.scale.set(sx, sy, sz);
+    rec.scale = [sx, sy, sz];
+
+    rec.worldX = rec.object.position.x;
+    rec.worldY = rec.object.position.y;
+    rec.worldZ = rec.object.position.z;
+    rec.rotationZ = rec.object.rotation.z;
+
+    this.selectionFeedback.update(rec.object);
+    this.emitSelectedPlacedObject();
+    this.requestRender();
+  }
+
+  public selectPlacedObject(id: string | null): void {
+    this.selectedPlacedId = id;
+    const rec = this.getSelectedPlacedRecord();
+    if (!rec) {
+      this.selectedPlacedId = null;
+    }
+    this.syncSelectionGizmoVisibility(rec);
+    this.emitSelectedPlacedObject();
+    this.requestRender();
+  }
+
+  public updateSelectedPlacedObjectScale(scale: [number, number, number] | number): void {
+    const rec = this.getSelectedPlacedRecord();
+    if (!rec) return;
+
+    const next: [number, number, number] =
+      typeof scale === 'number'
+        ? [
+            THREE.MathUtils.clamp(scale, MIN_PLACED_SCALE, MAX_PLACED_SCALE),
+            THREE.MathUtils.clamp(scale, MIN_PLACED_SCALE, MAX_PLACED_SCALE),
+            THREE.MathUtils.clamp(scale, MIN_PLACED_SCALE, MAX_PLACED_SCALE),
+          ]
+        : [
+            THREE.MathUtils.clamp(scale[0], MIN_PLACED_SCALE, MAX_PLACED_SCALE),
+            THREE.MathUtils.clamp(scale[1], MIN_PLACED_SCALE, MAX_PLACED_SCALE),
+            THREE.MathUtils.clamp(scale[2], MIN_PLACED_SCALE, MAX_PLACED_SCALE),
+          ];
+
+    rec.scale = next;
+    rec.object.scale.set(next[0], next[1], next[2]);
+    this.selectionFeedback.update(rec.object);
+    this.emitSelectedPlacedObject();
+    this.requestRender();
+  }
+
+  public registerCustomModel(name: string, rawObj: THREE.Object3D): void {
+    const ext = name.split('.').pop()?.toLowerCase() ?? '';
+    const obj = normalizeModelToSlot(rawObj, {
+      tamanoCasillas: 2,
+      rotacionDeg: 0,
+      yUpToZUp: ext === 'glb' || ext === 'gltf' || ext === 'obj',
+    });
+    this.customModelTemplates.set(name, obj);
+    if (!this.customModelNames.includes(name)) {
+      this.customModelNames.push(name);
+    }
+    this.editorSettings.selectedPropTemplateId = `custom:${name}`;
+    this.onCustomModelsChanged?.([...this.customModelNames]);
+    this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
+  }
+
+  public updateSelectedPlacedObjectRotation(rotationDeg: number): void {
+    const rec = this.getSelectedPlacedRecord();
+    if (!rec) return;
+    const rad = THREE.MathUtils.degToRad(rotationDeg);
+    rec.rotationZ = rad;
+    rec.object.rotation.set(0, 0, rad);
+    this.selectionFeedback.update(rec.object);
+    this.emitSelectedPlacedObject();
+    this.requestRender();
+  }
+
+  public deleteSelectedPlacedObject(): void {
+    const idx = this.placedObjectRecords.findIndex((r) => r.id === this.selectedPlacedId);
+    if (idx < 0) return;
+
+    const [rec] = this.placedObjectRecords.splice(idx, 1);
+    this.transformControls.detach();
+    this.transformControls.enabled = false;
+    this.transformControls.getHelper().visible = false;
+    this.selectionFeedback.update(null);
+
+    this.placedPropsGroup.remove(rec.object);
+    for (const d of rec.disposables) d.dispose();
+
+    this.selectedPlacedId = null;
+    this.emitSelectedPlacedObject();
+    this.requestRender();
+  }
+
+  public async importCustomModel(file: File): Promise<string> {
+    const rawObj = await loadCustom3DModelFile(file);
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    const obj = normalizeModelToSlot(rawObj, {
+      tamanoCasillas: 1.5,
+      rotacionDeg: 0,
+      yUpToZUp: ext === 'glb' || ext === 'gltf' || ext === 'obj',
+    });
+    this.customModelTemplates.set(file.name, obj);
+    if (!this.customModelNames.includes(file.name)) {
+      this.customModelNames.push(file.name);
+    }
+    this.editorSettings.selectedPropTemplateId = `custom:${file.name}`;
+    this.onCustomModelsChanged?.([...this.customModelNames]);
+    this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
+    return file.name;
+  }
+
+  public async importModZip(file: File): Promise<number> {
+    const assets = await importModZipArchive(file);
+    let count = 0;
+    for (const asset of assets) {
+      const ext = asset.filename.split('.').pop()?.toLowerCase() ?? '';
+      const normalized = normalizeModelToSlot(asset.object, {
+        tamanoCasillas: 1.5,
+        rotacionDeg: 0,
+        yUpToZUp: ext === 'glb' || ext === 'gltf' || ext === 'obj',
+      });
+      this.customModelTemplates.set(asset.filename, normalized);
+      if (!this.customModelNames.includes(asset.filename)) {
+        this.customModelNames.push(asset.filename);
+      }
+      count++;
+    }
+    if (count > 0) {
+      this.editorSettings.selectedPropTemplateId = `custom:${this.customModelNames[this.customModelNames.length - 1]}`;
+      this.onCustomModelsChanged?.([...this.customModelNames]);
+      this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
+    }
+    return count;
+  }
+
+  public setEditorSettings(settings: EditorBrushSettings): void {
+    this.editorSettings = { ...settings };
+    this.syncSelectionGizmoVisibility(this.getSelectedPlacedRecord());
+    this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
+    this.requestRender();
+  }
+
+  public setOverlayOptions(options: W3xOverlayOptions): void {
+    this.overlayOptions = { ...options };
+    this.rebuildOverlay();
+    this.requestRender();
+  }
+
+  public setDisplayOptions(options: { showGrid: boolean; wireframe: boolean }): void {
+    this.currentShowGrid = options.showGrid;
+    this.currentWireframe = options.wireframe;
+    if (this.groundResult) {
+      this.groundResult.material.uniforms.uShowGrid.value = options.showGrid ? 1.0 : 0.0;
+      this.groundResult.material.uniforms.uWireframeTint.value = options.wireframe ? 1.0 : 0.0;
+      this.groundResult.material.wireframe = options.wireframe;
+    }
+    if (this.cliffResult) {
+      this.cliffResult.material.uniforms.uShowGrid.value = options.showGrid ? 1.0 : 0.0;
+      this.cliffResult.material.uniforms.uWireframeTint.value = options.wireframe ? 1.0 : 0.0;
+      this.cliffResult.material.wireframe = options.wireframe;
+    }
+    if (this.waterResult) {
+      this.waterResult.material.uniforms.uShowGrid.value = options.showGrid ? 1.0 : 0.0;
+      this.waterResult.material.uniforms.uWireframeTint.value = options.wireframe ? 1.0 : 0.0;
+      this.waterResult.material.wireframe = options.wireframe;
+    }
+    this.requestRender();
+  }
+
+  public setCameraParams(distance: number, pitchDeg: number): void {
+    this.cameraDistance = Math.max(450, Math.min(8000, distance));
+    this.cameraPitchDeg = Math.max(25, Math.min(82, pitchDeg));
+    this.updateCameraTransform();
+    this.requestRender();
+  }
+
+  public frameCameraToBounds(bounds?: W3ICameraBounds | null): void {
+    if (bounds && Number.isFinite(bounds.minX) && Number.isFinite(bounds.maxX)) {
+      this.targetX = (bounds.minX + bounds.maxX) * 0.5;
+      this.targetY = (bounds.minY + bounds.maxY) * 0.5;
+      const span = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
+      this.cameraDistance = Math.max(1200, Math.min(5500, span * 0.52 || 1650));
+    } else {
+      const worldW = Math.max(1, this.currentMap.widthInVertices - 1) * TILE_SIZE;
+      const worldH = Math.max(1, this.currentMap.heightInVertices - 1) * TILE_SIZE;
+      this.targetX = this.currentMap.offsetX + worldW * 0.5;
+      this.targetY = this.currentMap.offsetY + worldH * 0.5;
+      this.cameraDistance = Math.max(1200, Math.min(4500, Math.max(worldW, worldH) * 0.42));
+    }
+    this.cameraPitchDeg = 56;
+    this.updateCameraTransform();
+    this.requestRender();
+  }
+
+  public resetCamera(): void {
+    this.frameCameraToBounds(this.currentExtras?.w3i?.cameraBounds);
+  }
+
+  private pickTerrainFromClientXY(clientX: number, clientY: number) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+    const farPoint = new THREE.Vector3(ndcX, ndcY, 0.5).unproject(this.camera);
+    const dir = farPoint.sub(this.camera.position).normalize();
+
+    return raycastTerrainMap(
+      this.currentMap,
+      [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      [dir.x, dir.y, dir.z]
+    );
+  }
+
+  private emitHoverInfo(): void {
+    if (this.hoverVx === null || this.hoverVy === null) {
+      this.onHoverVertex?.(null);
+      return;
+    }
+    const v =
+      this.currentMap.vertices[this.hoverVy * this.currentMap.widthInVertices + this.hoverVx];
+    if (!v) return;
+    this.onHoverVertex?.({
+      vx: this.hoverVx,
+      vy: this.hoverVy,
+      z: Math.round(getVertexGroundZ(v)),
+      layerHeight: v.layerHeight,
+      groundTextureCode: this.currentMap.groundTextures[v.groundTexture] ?? '?',
+      isWater: v.isWater,
+      isRamp: v.isRamp,
+      isBlight: v.isBlight,
+    });
+  }
+
+  private updateHoverAtPointer(clientX: number, clientY: number) {
+    const hit = this.pickTerrainFromClientXY(clientX, clientY);
+    if (!hit) {
+      if (this.hoverVx !== null || this.hoverVy !== null) {
+        this.hoverVx = null;
+        this.hoverVy = null;
+        this.brushCursor.update(this.currentMap, null, null, this.editorSettings);
+        this.emitHoverInfo();
+        this.requestRender();
+      }
+      return null;
+    }
+
+    if (hit.vx !== this.hoverVx || hit.vy !== this.hoverVy) {
+      this.hoverVx = hit.vx;
+      this.hoverVy = hit.vy;
+      this.brushCursor.update(this.currentMap, hit.vx, hit.vy, this.editorSettings);
+      this.emitHoverInfo();
+      this.requestRender();
+    }
+    return hit;
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  public requestRender(): void {
+    if (this.disposed) return;
+    if (this.renderBusy) {
+      this.renderDirty = true;
+      return;
+    }
+    this.renderBusy = true;
+    this.frameId = requestAnimationFrame(() => {
+      if (this.disposed) return;
+      this.renderDirty = false;
+
+      const nowMs = performance.now();
+      const rawDt = (nowMs - this.lastTickTime) * 0.001;
+      this.lastTickTime = nowMs;
+      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+      let keepSteppingGame = false;
+      if (this.appMode === 'editor') {
+        this.applyKeyboardPan();
+      } else if (this.appMode === 'playing' && this.gameStateSnapshot) {
+        keepSteppingGame = this.stepPlayingMode(dt, (nowMs - this.animStartTime) * 0.001);
+      }
+
+      if (this.waterResult && this.waterResult.tileCount > 0) {
+        this.waterResult.material.uniforms.uTime.value =
+          (nowMs - this.animStartTime) * 0.001;
+      }
+
+      this.renderer.render(this.scene, this.camera);
+
+      this.framesSinceStats++;
+      const now = performance.now();
+      if (now - this.lastStatsTime >= 250) {
+        this.currentFps = Math.round((this.framesSinceStats * 1000) / (now - this.lastStatsTime));
+        this.framesSinceStats = 0;
+        this.lastStatsTime = now;
+      }
+
+      if (this.onStats) {
+        this.onStats({
+          tileCount: this.groundResult?.tileCount ?? 0,
+          cliffCount: this.cliffResult?.cliffCount ?? 0,
+          rampCount: this.cliffResult?.rampCount ?? 0,
+          waterTileCount: this.waterResult?.tileCount ?? 0,
+          shallowWaterCount: this.waterResult?.shallowTileCount ?? 0,
+          deepWaterCount: this.waterResult?.deepTileCount ?? 0,
+          drawCalls: this.renderer.info.render.calls,
+          fps: this.currentFps,
+          isSoftwareGl: this.isSoftwareGl,
+        });
+      }
+
+      const hasAnimatedWater = (this.waterResult?.tileCount ?? 0) > 0;
+      const hasInputHeld =
+        this.keysHeld.size > 0 ||
+        Math.abs(this.virtualJoyX) > 0.05 ||
+        Math.abs(this.virtualJoyY) > 0.05;
+
+      const done = () => {
+        this.renderBusy = false;
+        if (this.renderDirty || hasInputHeld || keepSteppingGame || hasAnimatedWater) {
+          this.requestRender();
+        }
+      };
+
+      if (this.isSoftwareGl) {
+        this.afterDraw(done);
+      } else {
+        done();
+      }
+    });
+  }
+
+  private stepPlayingMode(dt: number, timeSec: number): boolean {
+    const state = this.gameStateSnapshot;
+    if (!state) return false;
+
+    const modalBlocking = Boolean(state.dialogue || state.battle || state.starterModalOpen);
+    let moveX = this.virtualJoyX;
+    let moveY = this.virtualJoyY;
+
+    if (!modalBlocking) {
+      if (this.keysHeld.has('ArrowLeft') || this.keysHeld.has('KeyA')) moveX -= 1;
+      if (this.keysHeld.has('ArrowRight') || this.keysHeld.has('KeyD')) moveX += 1;
+      if (this.keysHeld.has('ArrowUp') || this.keysHeld.has('KeyW')) moveY += 1;
+      if (this.keysHeld.has('ArrowDown') || this.keysHeld.has('KeyS')) moveY -= 1;
+    } else {
+      moveX = 0;
+      moveY = 0;
+    }
+
+    const mag = Math.hypot(moveX, moveY);
+    let isMoving = false;
+    if (mag > 0.08) {
+      const nx = moveX / Math.max(1, mag);
+      const ny = moveY / Math.max(1, mag);
+      const speed = 470;
+      const stepX = nx * speed * dt;
+      const stepY = ny * speed * dt;
+      const def = WORLD_MAPS[state.player.mapId];
+
+      let targetPx = state.player.worldX;
+      let targetPy = state.player.worldY;
+      const candidateX = targetPx + stepX;
+      const candidateY = targetPy + stepY;
+
+      if (isWorldPositionWalkable(def, candidateX, candidateY)) {
+        targetPx = candidateX;
+        targetPy = candidateY;
+      } else if (isWorldPositionWalkable(def, candidateX, targetPy)) {
+        targetPx = candidateX;
+      } else if (isWorldPositionWalkable(def, targetPx, candidateY)) {
+        targetPy = candidateY;
+      }
+
+      const distMoved = Math.hypot(targetPx - state.player.worldX, targetPy - state.player.worldY);
+      const facingRad = Math.atan2(ny, nx);
+      isMoving = distMoved > 0.01;
+      this.onGamePlayerStep?.(targetPx, targetPy, facingRad, distMoved);
+    }
+
+    this.gameWorldLayer.syncFromGameState(state, timeSec, isMoving);
+
+    // Exponential damping camera follow
+    const desiredX = state.player.worldX;
+    const desiredY = state.player.worldY + 40;
+    const dampFactor = 1 - Math.exp(-8 * dt);
+    this.targetX += (desiredX - this.targetX) * dampFactor;
+    this.targetY += (desiredY - this.targetY) * dampFactor;
+    this.cameraDistance += (1080 - this.cameraDistance) * dampFactor;
+    this.cameraPitchDeg += (46 - this.cameraPitchDeg) * dampFactor;
+    this.updateCameraTransform();
+
+    const camDiff =
+      Math.abs(desiredX - this.targetX) + Math.abs(desiredY - this.targetY);
+    return isMoving || camDiff > 1.5;
+  }
+
+  private applyKeyboardPan(): void {
+    if (this.keysHeld.size === 0) return;
+    const step = (this.cameraDistance / 1650) * 32;
+    let moved = false;
+    if (this.keysHeld.has('ArrowLeft') || this.keysHeld.has('KeyA')) {
+      this.targetX -= step;
+      moved = true;
+    }
+    if (this.keysHeld.has('ArrowRight') || this.keysHeld.has('KeyD')) {
+      this.targetX += step;
+      moved = true;
+    }
+    if (this.keysHeld.has('ArrowUp') || this.keysHeld.has('KeyW')) {
+      this.targetY += step;
+      moved = true;
+    }
+    if (this.keysHeld.has('ArrowDown') || this.keysHeld.has('KeyS')) {
+      this.targetY -= step;
+      moved = true;
+    }
+    if (moved) {
+      this.updateCameraTransform();
+    }
+  }
+
+  private readonly onResize = (): void => {
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height);
+    this.requestRender();
+  };
+
+  private pickPlacedObjectFromClientXY(clientX: number, clientY: number): PlacedObjectRecord | null {
+    if (this.placedObjectRecords.length === 0) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+    this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+    const hits = this.raycaster.intersectObjects(this.placedPropsGroup.children, true);
+    for (const hit of hits) {
+      let cur: THREE.Object3D | null = hit.object;
+      while (cur && cur !== this.placedPropsGroup) {
+        const id = cur.userData?.placedObjectId as string | undefined;
+        if (id) {
+          const rec = this.placedObjectRecords.find((r) => r.id === id);
+          if (rec) return rec;
+        }
+        cur = cur.parent;
+      }
+    }
+    return null;
+  }
+
+  private readonly onPointerDown = (e: PointerEvent): void => {
+    if (this.appMode === 'playing' && e.button === 0) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+        const hits = this.raycaster.intersectObjects(
+          this.gameWorldLayer.getInteractableHitObjects(),
+          true
+        );
+        for (const h of hits) {
+          let cur: THREE.Object3D | null = h.object;
+          while (cur) {
+            const interactId = cur.userData?.gameInteractId as string | undefined;
+            if (interactId) {
+              this.onGameObjectClicked?.(interactId);
+              return;
+            }
+            cur = cur.parent;
+          }
+        }
+      }
+      return;
+    }
+
+    if (this.appMode !== 'editor') {
+      return;
+    }
+
+    if (this.isGizmoDragging || (this.transformControls.enabled && this.transformControls.axis !== null)) {
+      return;
+    }
+
+    const inEditor = this.editorSettings.category !== 'navigate';
+
+    if (e.button === 0 && this.editorSettings.category === 'navigate') {
+      const hitPlaced = this.pickPlacedObjectFromClientXY(e.clientX, e.clientY);
+      if (hitPlaced) {
+        this.selectPlacedObject(hitPlaced.id);
+        return;
+      }
+    }
+
+    if (inEditor && e.button === 0) {
+      if (this.editorSettings.category === 'props') {
+        const hitPlaced = this.pickPlacedObjectFromClientXY(e.clientX, e.clientY);
+        if (hitPlaced) {
+          this.selectPlacedObject(hitPlaced.id);
+          return;
+        }
+
+        if (this.editorSettings.propInteractionMode === 'select') {
+          this.selectPlacedObject(null);
+          return;
+        }
+
+        const hit = this.updateHoverAtPointer(e.clientX, e.clientY);
+        if (!hit) return;
+
+        const templateId = this.editorSettings.selectedPropTemplateId || 'slot:casa_01';
+        const player = this.editorSettings.selectedPlayerIndex ?? 0;
+        const id = `placed_${++this.placedCounter}`;
+
+        if (templateId.startsWith('slot:')) {
+          const slotName = templateId.slice('slot:'.length);
+          const rotationZ = Math.random() * Math.PI * 2;
+          const inst = this.modelRegistry.instantiateSlotObject(slotName, { player });
+          const def = this.modelRegistry.getSlotDefinition(slotName);
+          inst.object.position.set(hit.worldX, hit.worldY, hit.worldZ);
+          inst.object.rotation.set(0, 0, rotationZ);
+          inst.object.scale.set(1, 1, 1);
+          inst.object.userData.placedObjectId = id;
+          this.placedPropsGroup.add(inst.object);
+          this.placedObjectRecords.push({
+            id,
+            label: def.etiqueta ?? slotName,
+            slotName,
+            customName: null,
+            proceduralId: null,
+            categoria: inst.categoria,
+            source: inst.source,
+            player,
+            worldX: hit.worldX,
+            worldY: hit.worldY,
+            worldZ: hit.worldZ,
+            rotationZ,
+            scale: [1, 1, 1],
+            object: inst.object,
+            disposables: inst.disposables,
+          });
+          this.selectPlacedObject(id);
+          return;
+        }
+
+        const rotationZ = Math.random() * Math.PI * 2;
+        let propObj: THREE.Object3D;
+        let label = templateId;
+        let customName: string | null = null;
+        let proceduralId: string | null = null;
+        let categoria: ModelCategory | 'custom' = 'custom';
+        let source: ModelLoadSource | 'custom' = 'custom';
+
+        if (templateId.startsWith('custom:')) {
+          customName = templateId.slice('custom:'.length);
+          label = customName;
+          const tmpl = this.customModelTemplates.get(customName);
+          propObj = tmpl ? tmpl.clone() : createProceduralPropMesh('human_house');
+        } else {
+          proceduralId = templateId;
+          label = templateId;
+          categoria = 'prop';
+          source = 'generado';
+          propObj = createProceduralPropMesh(templateId);
+        }
+
+        const isProcedural = !templateId.startsWith('custom:');
+        propObj.position.set(hit.worldX, hit.worldY, hit.worldZ);
+        propObj.rotation.set(0, 0, rotationZ);
+        propObj.scale.set(1, 1, 1);
+        propObj.userData.placedObjectId = id;
+        this.placedPropsGroup.add(propObj);
+        this.placedObjectRecords.push({
+          id,
+          label,
+          slotName: null,
+          customName,
+          proceduralId,
+          categoria,
+          source,
+          player,
+          worldX: hit.worldX,
+          worldY: hit.worldY,
+          worldZ: hit.worldZ,
+          rotationZ,
+          scale: [1, 1, 1],
+          object: propObj,
+          disposables: isProcedural ? [{ dispose: () => disposeObject3DResources(propObj) }] : [],
+        });
+        this.selectPlacedObject(id);
+        return;
+      }
+
+      const hit = this.updateHoverAtPointer(e.clientX, e.clientY);
+      if (hit) {
+        this.strokeBeforeVertices = cloneVertices(this.currentMap.vertices);
+        this.activeStroke = createStrokeContext(this.currentMap, hit.vx, hit.vy);
+        this.lastPaintedVx = hit.vx;
+        this.lastPaintedVy = hit.vy;
+        const changed = applyEditorBrush(
+          this.currentMap,
+          hit.vx,
+          hit.vy,
+          this.editorSettings,
+          this.activeStroke
+        );
+        if (changed.length > 0) {
+          this.refreshTerrainGeometry();
+        }
+      }
+      return;
+    }
+
+    if (e.button === 0 || e.button === 1 || e.button === 2) {
+      this.isPanning = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+    }
+  };
+
+  private readonly onPointerMove = (e: PointerEvent): void => {
+    if (this.isGizmoDragging) {
+      return;
+    }
+
+    if (this.isPanning) {
+      const dx = e.clientX - this.lastPointerX;
+      const dy = e.clientY - this.lastPointerY;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+
+      const scale = this.cameraDistance / 700;
+      this.targetX -= dx * scale;
+      this.targetY += dy * scale;
+      this.updateCameraTransform();
+      this.requestRender();
+      return;
+    }
+
+    if (this.editorSettings.category === 'navigate') {
+      return;
+    }
+
+    const hit = this.updateHoverAtPointer(e.clientX, e.clientY);
+    if (this.activeStroke && hit) {
+      const isContinuousHeight = this.editorSettings.category === 'height';
+      if (
+        isContinuousHeight ||
+        hit.vx !== this.lastPaintedVx ||
+        hit.vy !== this.lastPaintedVy
+      ) {
+        this.lastPaintedVx = hit.vx;
+        this.lastPaintedVy = hit.vy;
+        const changed = applyEditorBrush(
+          this.currentMap,
+          hit.vx,
+          hit.vy,
+          this.editorSettings,
+          this.activeStroke
+        );
+        if (changed.length > 0) {
+          this.refreshTerrainGeometry();
+        }
+      }
+    }
+  };
+
+  private readonly onPointerUp = (): void => {
+    this.isPanning = false;
+    if (this.isGizmoDragging) return;
+    if (this.activeStroke && this.strokeBeforeVertices) {
+      this.onStrokeCommitted?.(this.strokeBeforeVertices, { ...this.editorSettings });
+      this.activeStroke = null;
+      this.strokeBeforeVertices = null;
+      this.lastPaintedVx = -1;
+      this.lastPaintedVy = -1;
+    }
+  };
+
+  private readonly onWheel = (e: WheelEvent): void => {
+    e.preventDefault();
+    this.cameraDistance = Math.max(450, Math.min(8000, this.cameraDistance + e.deltaY * 1.1));
+    this.updateCameraTransform();
+    this.requestRender();
+  };
+
+  private readonly onContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+  };
+
+  private readonly onKeyDown = (e: KeyboardEvent): void => {
+    const activeEl = document.activeElement;
+    const activeTag = (activeEl?.tagName ?? '').toLowerCase();
+    if (activeTag === 'textarea') return;
+    if (activeTag === 'input' && (activeEl as HTMLInputElement).type !== 'range') return;
+    if (e.ctrlKey || e.metaKey) return;
+
+    if ((e.code === 'Delete' || e.code === 'Backspace') && this.selectedPlacedId) {
+      e.preventDefault();
+      this.deleteSelectedPlacedObject();
+      return;
+    }
+
+    if (e.code === 'Escape' && this.selectedPlacedId) {
+      e.preventDefault();
+      this.selectPlacedObject(null);
+      return;
+    }
+
+    if (
+      e.code === 'ArrowLeft' ||
+      e.code === 'ArrowRight' ||
+      e.code === 'ArrowUp' ||
+      e.code === 'ArrowDown' ||
+      e.code === 'KeyW' ||
+      e.code === 'KeyA' ||
+      e.code === 'KeyS' ||
+      e.code === 'KeyD'
+    ) {
+      this.keysHeld.add(e.code);
+      this.requestRender();
+    }
+  };
+
+  private readonly onKeyUp = (e: KeyboardEvent): void => {
+    this.keysHeld.delete(e.code);
+  };
+
+  private readonly onWindowBlur = (): void => {
+    this.keysHeld.clear();
+    this.virtualJoyX = 0;
+    this.virtualJoyY = 0;
+    this.isPanning = false;
+  };
+
+  private readonly onVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.onWindowBlur();
+    }
+  };
+
+  private bindEvents(): void {
+    const dom = this.renderer.domElement;
+    window.addEventListener('resize', this.onResize);
+    window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointerup', this.onPointerUp);
+    dom.addEventListener('pointerdown', this.onPointerDown);
+    dom.addEventListener('wheel', this.onWheel, { passive: false });
+    dom.addEventListener('contextmenu', this.onContextMenu);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+
+    const dom = this.renderer.domElement;
+    window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('blur', this.onWindowBlur);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    dom.removeEventListener('pointerdown', this.onPointerDown);
+    dom.removeEventListener('wheel', this.onWheel);
+    dom.removeEventListener('contextmenu', this.onContextMenu);
+
+    if (this.overlayResult) {
+      this.overlayResult.dispose();
+      this.overlayResult = null;
+    }
+
+    this.transformControls.detach();
+    this.transformControls.dispose();
+    this.selectionFeedback.dispose();
+    this.gameWorldLayer.dispose();
+
+    for (const rec of this.placedObjectRecords) {
+      for (const d of rec.disposables) d.dispose();
+    }
+    this.placedObjectRecords = [];
+
+    for (const tmpl of this.customModelTemplates.values()) {
+      disposeObject3DResources(tmpl);
+    }
+    this.customModelTemplates.clear();
+
+    this.unsubscribeModels();
+    this.modelRegistry.dispose();
+
+    if (this.sceneEnvironmentTex) {
+      this.sceneEnvironmentTex.dispose();
+      this.sceneEnvironmentTex = null;
+    }
+
+    this.disposeMeshesOnly();
+    this.invalidateTextureCaches();
+    this.brushCursor.dispose();
+
+    this.renderer.dispose();
+    if (dom.parentNode) {
+      dom.parentNode.removeChild(dom);
+    }
+  }
+}

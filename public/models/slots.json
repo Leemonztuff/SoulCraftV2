@@ -1,0 +1,163 @@
+{
+  "arbol_01": {
+    "etiqueta": "Árbol frondoso",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 1.15,
+    "rotacion": 0,
+    "provisional": "models/provisionales/arbol_01.glb"
+  },
+  "arbol_02": {
+    "etiqueta": "Árbol de bosque alto",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 1.25,
+    "rotacion": 0,
+    "provisional": "models/provisionales/arbol_02.glb"
+  },
+  "arbol_03": {
+    "etiqueta": "Árbol retorcido",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 1.15,
+    "rotacion": 0,
+    "provisional": "models/provisionales/arbol_03.glb"
+  },
+  "arbol_04": {
+    "etiqueta": "Árbol de sabana",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 1.2,
+    "rotacion": 0,
+    "provisional": "models/provisionales/arbol_04.glb"
+  },
+  "arbol_otono": {
+    "etiqueta": "Árbol otoñal",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 1.15,
+    "rotacion": 0,
+    "provisional": "models/provisionales/arbol_otono.glb"
+  },
+  "pino_nevado": {
+    "etiqueta": "Pino nevado",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 1.1,
+    "rotacion": 0,
+    "provisional": "models/provisionales/pino_nevado.glb"
+  },
+  "palmera_01": {
+    "etiqueta": "Palmera tropical",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 1.1,
+    "rotacion": 0,
+    "provisional": "models/provisionales/palmera_01.glb"
+  },
+  "arbusto_01": {
+    "etiqueta": "Arbusto / Matorral",
+    "categoria": "vegetacion",
+    "tamanoCasillas": 0.75,
+    "rotacion": 0,
+    "provisional": "models/provisionales/arbusto_01.glb"
+  },
+  "roca_01": {
+    "etiqueta": "Roca / Peñasco",
+    "categoria": "prop",
+    "tamanoCasillas": 0.95,
+    "rotacion": 0,
+    "provisional": "models/provisionales/roca_01.glb"
+  },
+  "caja_01": {
+    "etiqueta": "Caja de suministros",
+    "categoria": "prop",
+    "tamanoCasillas": 0.65,
+    "rotacion": 0,
+    "provisional": "models/provisionales/caja_01.glb"
+  },
+  "barril_01": {
+    "etiqueta": "Barril de madera",
+    "categoria": "prop",
+    "tamanoCasillas": 0.55,
+    "rotacion": 0,
+    "provisional": "models/provisionales/barril_01.glb"
+  },
+  "ruina_01": {
+    "etiqueta": "Columna / Ruina",
+    "categoria": "prop",
+    "tamanoCasillas": 1.1,
+    "rotacion": 0,
+    "provisional": "models/provisionales/ruina_01.glb"
+  },
+  "antorcha_01": {
+    "etiqueta": "Brasero / Antorcha",
+    "categoria": "prop",
+    "tamanoCasillas": 0.6,
+    "rotacion": 0,
+    "provisional": "models/provisionales/antorcha_01.glb"
+  },
+  "ayuntamiento": {
+    "etiqueta": "Ayuntamiento",
+    "categoria": "edificio",
+    "tamanoCasillas": 3.5,
+    "rotacion": 0,
+    "provisional": "models/provisionales/ayuntamiento.glb"
+  },
+  "cuartel": {
+    "etiqueta": "Cuartel",
+    "categoria": "edificio",
+    "tamanoCasillas": 3.0,
+    "rotacion": 0,
+    "provisional": "models/provisionales/cuartel.glb"
+  },
+  "casa_01": {
+    "etiqueta": "Casa / Granja",
+    "categoria": "edificio",
+    "tamanoCasillas": 2.0,
+    "rotacion": 0,
+    "provisional": "models/provisionales/casa_01.glb"
+  },
+  "torre_01": {
+    "etiqueta": "Torre de vigilancia",
+    "categoria": "edificio",
+    "tamanoCasillas": 1.5,
+    "rotacion": 0,
+    "provisional": "models/provisionales/torre_01.glb"
+  },
+  "altar_01": {
+    "etiqueta": "Altar de héroes",
+    "categoria": "edificio",
+    "tamanoCasillas": 2.5,
+    "rotacion": 0,
+    "provisional": "models/provisionales/altar_01.glb"
+  },
+  "herreria_01": {
+    "etiqueta": "Herrería / Forja",
+    "categoria": "edificio",
+    "tamanoCasillas": 2.5,
+    "rotacion": 0,
+    "provisional": "models/provisionales/herreria_01.glb"
+  },
+  "aserradero_01": {
+    "etiqueta": "Aserradero / Taller",
+    "categoria": "edificio",
+    "tamanoCasillas": 2.5,
+    "rotacion": 0,
+    "provisional": "models/provisionales/aserradero_01.glb"
+  },
+  "tienda_01": {
+    "etiqueta": "Mercado / Tienda",
+    "categoria": "edificio",
+    "tamanoCasillas": 2.5,
+    "rotacion": 0,
+    "provisional": "models/provisionales/tienda_01.glb"
+  },
+  "mina_oro": {
+    "etiqueta": "Mina de oro",
+    "categoria": "edificio",
+    "tamanoCasillas": 3.0,
+    "rotacion": 0,
+    "provisional": "models/provisionales/mina_oro.glb"
+  },
+  "fuente_01": {
+    "etiqueta": "Fuente mágica",
+    "categoria": "edificio",
+    "tamanoCasillas": 2.2,
+    "rotacion": 0,
+    "provisional": "models/provisionales/fuente_01.glb"
+  }
+}
