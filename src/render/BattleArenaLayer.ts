@@ -622,6 +622,10 @@ export class BattleArenaLayer {
   private activeTerrain: TerrainMapData | null = null;
   private lastBattleRef: BattleState | null = null;
 
+  /** Center of the tactical grid in world coordinates (player position at battle start). */
+  private battleCenterX = 0;
+  private battleCenterY = 0;
+
   constructor(private readonly modelRegistry: ModelSlotRegistry) {
     this.shadowTex = createContactShadowTex();
     this.impactRingGeo = new THREE.RingGeometry(18, 28, 28);
@@ -687,6 +691,9 @@ export class BattleArenaLayer {
     this.clearArenaMeshes();
     this.activeTerrain = map;
     this.lastBattleRef = battle;
+
+    this.battleCenterX = playerWorldX;
+    this.battleCenterY = playerWorldY;
 
     const centerX = playerWorldX;
     const centerY = playerWorldY;
@@ -764,7 +771,7 @@ export class BattleArenaLayer {
       null;
     if (!sel) return null;
     const { worldX, worldY } = tacticalCellToWorld(sel.x, sel.y);
-    return { x: worldX, y: worldY };
+    return { x: this.battleCenterX + worldX, y: this.battleCenterY + worldY };
   }
 
   private spawnImpactRing(worldX: number, worldY: number, worldZ: number, color: string): void {
@@ -1045,7 +1052,9 @@ export class BattleArenaLayer {
       aliveIds.add(u.unitId);
 
       const { worldX, worldY } = tacticalCellToWorld(u.x, u.y);
-      const worldZ = sampleTerrainWorldZ(this.activeTerrain, worldX, worldY);
+      const wx = this.battleCenterX + worldX;
+      const wy = this.battleCenterY + worldY;
+      const worldZ = sampleTerrainWorldZ(this.activeTerrain, wx, wy);
       const yaw = facingToYaw(u.facing);
 
       let rec = this.unitActors.get(u.unitId);
@@ -1069,11 +1078,11 @@ export class BattleArenaLayer {
           bodyPivot: model.bodyPivot,
           facingChevron: chevron,
           animatedParts: model.animatedParts,
-          visualX: worldX,
-          visualY: worldY,
+          visualX: wx,
+          visualY: wy,
           visualZ: worldZ,
-          targetX: worldX,
-          targetY: worldY,
+          targetX: wx,
+          targetY: wy,
           targetZ: worldZ,
           visualYaw: yaw,
           targetYaw: yaw,
@@ -1116,8 +1125,8 @@ export class BattleArenaLayer {
         rec.lastAp = u.ap;
         rec.lastGridX = u.x;
         rec.lastGridY = u.y;
-        rec.targetX = worldX;
-        rec.targetY = worldY;
+        rec.targetX = wx;
+        rec.targetY = wy;
         rec.targetZ = worldZ;
         rec.targetYaw = yaw;
       }
@@ -1138,20 +1147,22 @@ export class BattleArenaLayer {
       if (orb.hp <= 0) continue;
       aliveOrbIds.add(orb.orbId);
       const { worldX, worldY } = tacticalCellToWorld(orb.x, orb.y);
-      const worldZ = sampleTerrainWorldZ(this.activeTerrain, worldX, worldY);
+      const wx = this.battleCenterX + worldX;
+      const wy = this.battleCenterY + worldY;
+      const worldZ = sampleTerrainWorldZ(this.activeTerrain, wx, wy);
       if (!this.orbActors.has(orb.orbId)) {
         const built = buildSummoningOrbMesh(orb.team, this.shadowTex);
-        built.root.position.set(worldX, worldY, worldZ);
+        built.root.position.set(wx, wy, worldZ);
         this.actorsGroup.add(built.root);
         this.orbActors.set(orb.orbId, {
           orbId: orb.orbId,
           team: orb.team,
           ...built,
-          worldX,
-          worldY,
+          worldX: wx,
+          worldY: wy,
           worldZ,
         });
-        this.spawnImpactRing(worldX, worldY, worldZ, orb.team === 'player' ? '#10b981' : '#f43f5e');
+        this.spawnImpactRing(wx, wy, worldZ, orb.team === 'player' ? '#10b981' : '#f43f5e');
       }
     }
 

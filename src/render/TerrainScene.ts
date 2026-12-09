@@ -227,6 +227,10 @@ export class TerrainSceneController {
   private battleDome: THREE.Mesh | null = null;
   private lastBattleMoveRayMs = 0;
 
+  /** Center of the tactical grid in world coordinates (player position at battle start). */
+  private battleCenterX = 0;
+  private battleCenterY = 0;
+
   // Fade transition state for entering/exiting battle dome
   private fadeAlpha = 0; // 0 = fully transparent (exploration), 1 = fully opaque (battle dome)
   private fadeTargetAlpha = 0;
@@ -542,12 +546,17 @@ export class TerrainSceneController {
       if (!this.isBattleActive) {
         this.isBattleActive = true;
         this.lastSelectedBattleUnitId = state.battle.selectedUnitId;
+        // Remember the player position as the tactical grid center
+        this.battleCenterX = state.player.worldX;
+        this.battleCenterY = state.player.worldY;
+        // Hide the exploration world layer so NPCs/props don't overlap with battle units
+        this.gameWorldLayer.group.visible = false;
         // Project the tactical grid on top of the current world terrain at the player's position
         this.battleArenaLayer.setupBattleOnWorld(
           this.currentMap,
           state.battle,
-          state.player.worldX,
-          state.player.worldY
+          this.battleCenterX,
+          this.battleCenterY
         );
         this.battleArenaLayer.group.visible = true;
         // Camera is positioned by enterBattleMode (fade-in dome handles the transition)
