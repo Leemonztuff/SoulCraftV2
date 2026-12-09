@@ -360,20 +360,20 @@ export class TerrainSceneController {
     this.battleArenaLayer = new BattleArenaLayer(this.modelRegistry);
     this.scene.add(this.battleArenaLayer.group);
 
-    // Battle dome: darkened hemisphere around the battle area.
-    // Small enough to only enclose the tactical grid (~25x25 tiles),
-    // semi-transparent so the terrain underneath stays visible.
+    // Battle dome: fully opaque hemisphere that encloses the battle area,
+    // hiding the exploration world behind it so those meshes/assets/models
+    // don't need to be rendered during battle (saves GPU/CPU resources).
     this.fadeMaterial = new THREE.MeshBasicMaterial({
       color: '#1a2533',
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      depthTest: false,
+      transparent: false,
+      opacity: 1,
+      depthWrite: true,
+      depthTest: true,
       side: THREE.BackSide, // render from inside so the player is enclosed
     });
-    // Radius ~2000 covers the 25x25 tactical grid centered on the player
-    // (diagonal from center to corner ≈ 2263 units).
-    const domeGeo = new THREE.SphereGeometry(2000, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2);
+    // Radius ~3000 fully covers the 25x25 tactical grid centered on the player
+    // (diagonal from center to corner ≈ 2263 units) with margin.
+    const domeGeo = new THREE.SphereGeometry(3000, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2);
     this.battleDome = new THREE.Mesh(domeGeo, this.fadeMaterial);
     this.battleDome.position.set(0, 0, 0); // centered on player at ground level
     this.battleDome.visible = false;
@@ -699,12 +699,32 @@ export class TerrainSceneController {
    */
   public enterBattleMode(playerWorldX: number, playerWorldY: number): void {
     this.isBattleActive = true;
-    this.fadeTargetAlpha = 0.45;
+    this.fadeTargetAlpha = 1;
 
     if (this.battleDome && this.fadeMaterial) {
       this.battleDome.position.set(playerWorldX, playerWorldY, 0);
       this.battleDome.visible = true;
     }
+
+    // Hide exploration terrain meshes behind the dome to save render resources.
+    // Only battle arena tiles/units should be visible during battle.
+    if (this.groundResult) {
+      for (const chunk of this.groundResult.chunks) {
+        chunk.mesh.visible = false;
+      }
+    }
+    if (this.waterResult) {
+      for (const chunk of this.waterResult.chunks) {
+        chunk.mesh.visible = false;
+      }
+    }
+    if (this.cliffResult) {
+      this.cliffResult.group.visible = false;
+    }
+
+    // Hide editor brush cursor during battle (it's an editor tool, not needed in battle)
+    this.brushCursor.group.visible = false;
+    this.selectionFeedback.group.visible = false;
 
     // Position the battle camera at the player location, looking down at the arena
     this.desiredTargetX = playerWorldX;
@@ -723,6 +743,24 @@ export class TerrainSceneController {
   public exitBattleMode(): void {
     this.isBattleActive = false;
     this.fadeTargetAlpha = 0;
+
+    // Restore exploration terrain meshes
+    if (this.groundResult) {
+      for (const chunk of this.groundResult.chunks) {
+        chunk.mesh.visible = true;
+      }
+    }
+    if (this.waterResult) {
+      for (const chunk of this.waterResult.chunks) {
+        chunk.mesh.visible = true;
+      }
+    }
+    if (this.cliffResult) {
+      this.cliffResult.group.visible = true;
+    }
+
+    this.selectionFeedback.group.visible = true;
+
     this.requestRender();
   }
 
