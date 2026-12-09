@@ -9,13 +9,10 @@ import {
   chooseStarter,
   collectStarterSupplies,
   createInitialGameState,
-  executeBattleMove,
   findNearestInteractable,
   finishBattle,
   interactWithTarget,
-  resolvePokeballCapture,
   stepPlayerMovement,
-  throwPokeballInBattle,
   transitionToMap,
   usePotionOutOfBattle,
 } from '../src/game/engine';
@@ -26,9 +23,95 @@ import {
   sampleTerrainWorldZ,
   syncGameMapFromEditor,
 } from '../src/game/maps';
+import { MOVES_DB } from '../src/game/pokedexData';
+import {
+  attackWithTacticalUnit,
+  canUnitAttackUnit,
+  endPlayerTacticalTurn,
+  getReachableTiles,
+  moveTacticalUnit,
+  runEnemyTacticalTurn,
+  selectTacticalUnit,
+  setTacticalActionMode,
+} from '../src/game/tacticalBattle';
 
-describe('RPG Vertical Slice Engine', () => {
-  it('completes full tutorial -> starter -> supplies -> mirror battle -> Route 1 -> guaranteed catch flow', () => {
+function autoWinTactical(initialState: ReturnType<typeof createInitialGameState>) {
+  let state = initialState;
+  let guard = 0;
+  while (
+    state.battle &&
+    state.battle.phase !== 'victory' &&
+    state.battle.phase !== 'defeat' &&
+    guard < 50
+  ) {
+    if (state.battle.phase === 'enemy_turn') {
+      state = runEnemyTacticalTurn(state, 0.92);
+      guard++;
+      continue;
+    }
+
+    const battle = state.battle;
+    const friendlies = battle.units.filter((u) => u.team === 'player' && u.hp > 0);
+    if (friendlies.length === 0) break;
+
+    let didAct = false;
+    for (const unit of friendlies) {
+      if (unit.ap < 2) continue;
+      const validTargets = battle.units
+        .filter((u) => u.hp > 0 && canUnitAttackUnit(unit, u))
+        .sort((a, b) => {
+          if (unit.isRuler && a.isRuler !== b.isRuler) return a.isRuler ? -1 : 1;
+          const da = Math.abs(unit.x - a.x) + Math.abs(unit.y - a.y);
+          const db = Math.abs(unit.x - b.x) + Math.abs(unit.y - b.y);
+          return da - db;
+        });
+      const enemyTarget = validTargets[0];
+      if (!enemyTarget) continue;
+
+      state = selectTacticalUnit(state, unit.unitId);
+      const bestMoveIdx = unit.moves.findIndex(
+        (m) => m.currentPp > 0 && (MOVES_DB[m.moveId]?.apCost ?? 2) <= unit.ap && (MOVES_DB[m.moveId]?.range ?? 1) >= 2
+      );
+      const moveIdx = bestMoveIdx >= 0 ? bestMoveIdx : 0;
+      const moveDef = MOVES_DB[unit.moves[moveIdx]?.moveId ?? ''];
+      const moveRange = moveDef?.range ?? 1;
+      const dist = Math.abs(unit.x - enemyTarget.x) + Math.abs(unit.y - enemyTarget.y);
+      if (dist <= moveRange && unit.ap >= (moveDef?.apCost ?? 2)) {
+        state = setTacticalActionMode(state, 'attack', { moveIndex: moveIdx });
+        const afterAtk = attackWithTacticalUnit(state, enemyTarget.x, enemyTarget.y, 1.0);
+        if (afterAtk !== state) {
+          state = afterAtk;
+          didAct = true;
+          break;
+        }
+      }
+      const reachable = Array.from(getReachableTiles(battle, unit).keys())
+        .map((k) => {
+          const [rx, ry] = k.split(',').map(Number);
+          return { rx, ry, d: Math.abs(rx - enemyTarget.x) + Math.abs(ry - enemyTarget.y) };
+        })
+        .filter((c) => c.d < dist)
+        .sort((a, b) => a.d - b.d);
+      if (reachable.length > 0) {
+        const moved = moveTacticalUnit(state, reachable[0].rx, reachable[0].ry);
+        if (moved !== state) {
+          state = moved;
+          didAct = true;
+          break;
+        }
+      }
+    }
+
+    if (!didAct) {
+      state = endPlayerTacticalTurn(state);
+    }
+    guard++;
+  }
+  return state;
+}
+
+describe('RPG Vertical Slice Engine (Monster Seed Tactical)', () => {
+  it('completes full tutorial -> starter -> supplies -> tactical mirror battle -> Route 1 -> tall grass drops', () => {
     let state = createInitialGameState();
     expect(state.questStage).toBe('talk_guide');
 
@@ -55,20 +138,20 @@ describe('RPG Vertical Slice Engine', () => {
     expect(tableTarget?.id).toBe('obj_starter_table');
     expect(tableTarget?.actionLabel).toBe('Examinar');
 
-    // Collect supplies
+    // Collect supplies (Seeds + Solutions + Potions)
     state = collectStarterSupplies(state);
-    expect(state.inventory.pokeballs).toBe(5);
+    expect(state.inventory.seeds.semilla_brasa).toBeGreaterThanOrEqual(1);
+    expect(state.inventory.solutions.sol_vital).toBeGreaterThanOrEqual(1);
     expect(state.inventory.potions).toBe(3);
     expect(state.questStage).toBe('rival_battle');
 
-    // Supply chest prompt now updates to Examinar
-    state.player.worldX = 240;
-    state.player.worldY = -80;
-    const chestTarget = findNearestInteractable(state);
-    expect(chestTarget?.id).toBe('obj_supply_chest');
-    expect(chestTarget?.actionLabel).toBe('Examinar');
+    // Incubator interactable present near tienda_01
+    state.player.worldX = 390;
+    state.player.worldY = 100;
+    const incTarget = findNearestInteractable(state);
+    expect(incTarget?.id).toBe('obj_incubator');
 
-    // Battle Mirror Rival
+    // Battle Mirror Rival on 7x7 Tactical Grid
     state.player.worldX = 0;
     state.player.worldY = 700;
     const rivalTarget = findNearestInteractable(state);
@@ -78,13 +161,9 @@ describe('RPG Vertical Slice Engine', () => {
       state = advanceDialogue(state);
     }
     expect(state.battle?.kind).toBe('rival_mirror');
-    expect(state.battle?.enemy.speciesId).toBe('pyrokit');
+    expect(state.battle?.gridWidth).toBe(7);
 
-    let safety = 0;
-    while (state.battle && state.battle.phase === 'command' && safety < 20) {
-      state = executeBattleMove(state, 1, 1.0);
-      safety++;
-    }
+    state = autoWinTactical(state);
     expect(state.battle?.phase).toBe('victory');
     state = finishBattle(state);
     while (state.dialogue) {
@@ -97,23 +176,27 @@ describe('RPG Vertical Slice Engine', () => {
     expect(state.discoveredMaps).toContain('ruta_1_norte');
     expect(state.questStage).toBe('wild_encounter');
 
-    // Trigger wild encounter in tall grass and use guaranteed capture
+    // Trigger wild tactical encounter in tall grass -> win -> drops seeds & solutions
+    const seedsBefore = Object.values(state.inventory.seeds).reduce((a, b) => a + b, 0);
+    const solsBefore = Object.values(state.inventory.solutions).reduce((a, b) => a + b, 0);
+
     state.player.worldX = 0;
     state.player.worldY = -120;
     state = stepPlayerMovement(state, 0, 20, Math.PI / 2, 220);
     expect(state.battle?.kind).toBe('wild');
-    expect(state.battle?.guaranteedCapture).toBe(true);
 
-    state = throwPokeballInBattle(state, { instantResolve: false });
-    expect(state.battle?.phase).toBe('animating_capture');
-    state = resolvePokeballCapture(state);
-    expect(state.battle?.phase).toBe('caught');
+    state = autoWinTactical(state);
+    expect(state.battle?.phase).toBe('victory');
     state = finishBattle(state);
-    expect(state.party.length).toBe(2);
     expect(state.questStage).toBe('completed');
 
-    // Potion healing out of battle if damaged
-    if (state.party[0].currentHp < state.party[0].maxHp) {
+    const seedsAfter = Object.values(state.inventory.seeds).reduce((a, b) => a + b, 0);
+    const solsAfter = Object.values(state.inventory.solutions).reduce((a, b) => a + b, 0);
+    expect(seedsAfter).toBeGreaterThan(seedsBefore);
+    expect(solsAfter).toBeGreaterThan(solsBefore);
+
+    // Potion healing out of battle if damaged (or skip if starter crystallized into a Reborn Seed)
+    if (state.party[0] && state.party[0].currentHp < state.party[0].maxHp) {
       const beforePotions = state.inventory.potions;
       state = usePotionOutOfBattle(state, 0);
       expect(state.inventory.potions).toBe(beforePotions - 1);

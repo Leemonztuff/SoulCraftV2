@@ -1,6 +1,6 @@
 {
   "name": "Remix Soulcraft",
-  "description": "Imported from GitHub: Leemonztuff/Soulcraft",
+  "description": "Aventura RPG estilo monstruos de bolsillo sobre terreno 3D Warcraft III con editor de mapas .w3e integrado.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

@@ -40,6 +40,8 @@ import {
   createW3xOverlayGroup,
 } from './w3xOverlay';
 import { GameWorldLayer } from './GameWorldLayer';
+import { BattleArenaLayer, ProjectedBattleUnit } from './BattleArenaLayer';
+import { BattleArenaSceneData, buildBattleArenaSceneData } from '../game/battleArenaMap';
 import { WORLD_MAPS, isWorldPositionWalkable, sampleTerrainWorldZ } from '../game/maps';
 import { AppScreenMode, GameState, MapId, MapPropPlacement } from '../game/types';
 
@@ -185,11 +187,29 @@ export class TerrainSceneController {
   private targetY = 0;
   private cameraDistance = 1650;
   private cameraPitchDeg = 56;
+  private cameraYawDeg = 0;
+
+  private desiredTargetX = 0;
+  private desiredTargetY = 0;
+  private desiredCameraDistance = 1650;
+  private desiredCameraPitchDeg = 56;
+  private desiredCameraYawDeg = 0;
+  private playZoomDistance = 1080;
+  private cameraShakeAmount = 0;
+  private lastSelectedBattleUnitId: string | null = null;
 
   private keysHeld = new Set<string>();
   private isPanning = false;
+  private isOrbitingBattle = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private activeTouchPointers = new Map<
+    number,
+    { x: number; y: number; startX: number; startY: number }
+  >();
+  private lastPinchDist: number | null = null;
+  private touchOrbitActive = false;
+  private hadMultiTouch = false;
 
   private frameId = 0;
   private disposed = false;
@@ -202,6 +222,10 @@ export class TerrainSceneController {
   private appMode: AppScreenMode = 'title';
   private editorPreviewMapId: MapId | null = null;
   private gameWorldLayer: GameWorldLayer;
+  private battleArenaLayer: BattleArenaLayer;
+  private isBattleActive = false;
+  private battleArenaData: BattleArenaSceneData | null = null;
+  private lastBattleMoveRayMs = 0;
   private gameStateSnapshot: GameState | null = null;
   private virtualJoyX = 0;
   private virtualJoyY = 0;
@@ -213,6 +237,9 @@ export class TerrainSceneController {
     distanceMoved: number
   ) => void;
   private readonly onGameObjectClicked?: (interactId: string) => void;
+  private readonly onBattleTileClicked?: (gx: number, gy: number) => void;
+  private readonly onBattleTileHover?: (cell: { gx: number; gy: number } | null) => void;
+  private readonly onBattleProjectedMarkers?: (markers: ProjectedBattleUnit[]) => void;
 
   constructor(
     container: HTMLElement,
@@ -242,6 +269,9 @@ export class TerrainSceneController {
         distanceMoved: number
       ) => void;
       onGameObjectClicked?: (interactId: string) => void;
+      onBattleTileClicked?: (gx: number, gy: number) => void;
+      onBattleTileHover?: (cell: { gx: number; gy: number } | null) => void;
+      onBattleProjectedMarkers?: (markers: ProjectedBattleUnit[]) => void;
     }
   ) {
     this.container = container;
@@ -252,6 +282,9 @@ export class TerrainSceneController {
     this.onSelectedPlacedObjectChange = options?.onSelectedPlacedObjectChange;
     this.onGamePlayerStep = options?.onGamePlayerStep;
     this.onGameObjectClicked = options?.onGameObjectClicked;
+    this.onBattleTileClicked = options?.onBattleTileClicked;
+    this.onBattleTileHover = options?.onBattleTileHover;
+    this.onBattleProjectedMarkers = options?.onBattleProjectedMarkers;
     this.isSoftwareGl = detectSoftwareWebGL();
     this.currentMap = initialMap;
     this.currentTextureTable = options?.textureTable;
@@ -284,6 +317,7 @@ export class TerrainSceneController {
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
     this.renderer.setSize(width, height);
+    this.renderer.domElement.style.touchAction = 'none';
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
@@ -309,6 +343,9 @@ export class TerrainSceneController {
     );
     this.gameWorldLayer.group.visible = this.appMode !== 'editor';
     this.scene.add(this.gameWorldLayer.group);
+
+    this.battleArenaLayer = new BattleArenaLayer(this.modelRegistry);
+    this.scene.add(this.battleArenaLayer.group);
 
     this.camera = new THREE.PerspectiveCamera(45, width / height, 20, 26000);
     this.camera.up.set(0, 0, 1);
@@ -336,6 +373,9 @@ export class TerrainSceneController {
       this.onModelsSnapshot?.(snapshot);
       this.refreshPlacedPropsFromRegistry();
       this.gameWorldLayer.rebuildMapProps();
+      if (this.isBattleActive && this.battleArenaData && this.gameStateSnapshot?.battle) {
+        this.battleArenaLayer.setupArenaScene(this.battleArenaData, this.gameStateSnapshot.battle);
+      }
       if (this.currentExtras) {
         this.rebuildOverlay();
       }
@@ -367,13 +407,24 @@ export class TerrainSceneController {
       this.targetY = -120;
       this.cameraDistance = 1350;
       this.cameraPitchDeg = 38;
+      this.cameraYawDeg = 0;
     } else if (this.appMode === 'playing' || this.appMode === 'paused') {
       this.targetX = this.gameStateSnapshot.player.worldX;
       this.targetY = this.gameStateSnapshot.player.worldY + 40;
-      this.cameraDistance = 1080;
+      this.cameraDistance = this.playZoomDistance;
       this.cameraPitchDeg = 46;
+      this.cameraYawDeg = 0;
     }
+    this.syncDesiredCameraToCurrent();
     this.updateCameraTransform();
+  }
+
+  private syncDesiredCameraToCurrent(): void {
+    this.desiredTargetX = this.targetX;
+    this.desiredTargetY = this.targetY;
+    this.desiredCameraDistance = this.cameraDistance;
+    this.desiredCameraPitchDeg = this.cameraPitchDeg;
+    this.desiredCameraYawDeg = this.cameraYawDeg;
   }
 
   public setAppMode(mode: AppScreenMode): void {
@@ -383,10 +434,24 @@ export class TerrainSceneController {
     this.virtualJoyX = 0;
     this.virtualJoyY = 0;
     this.isPanning = false;
+    this.isOrbitingBattle = false;
+    this.activeTouchPointers.clear();
+    this.lastPinchDist = null;
+    this.touchOrbitActive = false;
+    this.hadMultiTouch = false;
 
     const isEditor = mode === 'editor';
     this.placedPropsGroup.visible = isEditor;
     this.brushCursor.group.visible = isEditor;
+
+    if (isEditor && this.isBattleActive) {
+      this.isBattleActive = false;
+      this.battleArenaLayer.clearArenaMeshes();
+      this.battleArenaLayer.group.visible = false;
+      this.cameraYawDeg = 0;
+      this.desiredCameraYawDeg = 0;
+    }
+
     this.gameWorldLayer.setEditorPreview(
       isEditor,
       this.editorPreviewMapId,
@@ -395,16 +460,15 @@ export class TerrainSceneController {
     if (!isEditor) {
       this.selectPlacedObject(null);
       if (this.gameStateSnapshot) {
-        this.gameWorldLayer.syncFromGameState(
-          this.gameStateSnapshot,
-          (performance.now() - this.animStartTime) * 0.001,
-          false
-        );
+        this.setGameStateSnapshot(this.gameStateSnapshot);
       }
-      if (prevMode === 'editor' || mode === 'title' || prevMode === 'title') {
+      if (!this.isBattleActive && (prevMode === 'editor' || mode === 'title' || prevMode === 'title')) {
+        this.cameraYawDeg = 0;
         this.snapCameraToGameMode();
       }
     } else {
+      this.cameraYawDeg = 0;
+      this.desiredCameraYawDeg = 0;
       this.frameCameraToBounds(this.currentExtras?.w3i?.cameraBounds);
     }
     this.requestRender();
@@ -420,9 +484,94 @@ export class TerrainSceneController {
     this.requestRender();
   }
 
+  public orbitBattleCamera(deltaYawDeg: number): void {
+    if (!this.isBattleActive) return;
+    this.desiredCameraYawDeg += deltaYawDeg;
+    this.requestRender();
+  }
+
+  public resetBattleCamera(): void {
+    if (!this.isBattleActive) return;
+    this.desiredTargetX = 0;
+    this.desiredTargetY = -20;
+    this.desiredCameraDistance = 1140;
+    this.desiredCameraPitchDeg = 42;
+    this.desiredCameraYawDeg = -20;
+    this.requestRender();
+  }
+
   public setGameStateSnapshot(state: GameState): void {
     const prevMapId = this.gameStateSnapshot?.player.mapId;
     this.gameStateSnapshot = state;
+
+    const shouldBeBattle = Boolean(state.battle && this.appMode === 'playing');
+    if (shouldBeBattle && state.battle) {
+      if (!this.isBattleActive) {
+        this.isBattleActive = true;
+        this.lastSelectedBattleUnitId = state.battle.selectedUnitId;
+        this.battleArenaData = buildBattleArenaSceneData(state.battle);
+        this.gameWorldLayer.group.visible = false;
+        this.battleArenaLayer.group.visible = true;
+        this.setMap(this.battleArenaData.terrain, {
+          showGrid: false,
+          wireframe: false,
+          textureTable: this.currentTextureTable,
+          extras: null,
+          frameCamera: false,
+        });
+        this.battleArenaLayer.setupArenaScene(this.battleArenaData, state.battle);
+        // Start slightly wider & higher for smooth cinematic battle entry swoop
+        this.targetX = 0;
+        this.targetY = -20;
+        this.cameraDistance = 1380;
+        this.cameraPitchDeg = 50;
+        this.cameraYawDeg = -32;
+        this.desiredTargetX = 0;
+        this.desiredTargetY = -20;
+        this.desiredCameraDistance = 1140;
+        this.desiredCameraPitchDeg = 42;
+        this.desiredCameraYawDeg = -20;
+        this.updateCameraTransform();
+      } else {
+        this.battleArenaLayer.syncBattleState(state.battle);
+        if (state.battle.selectedUnitId !== this.lastSelectedBattleUnitId) {
+          this.lastSelectedBattleUnitId = state.battle.selectedUnitId;
+          const focusPos = this.battleArenaLayer.getSelectedUnitWorldPos();
+          if (focusPos) {
+            this.desiredTargetX = focusPos.x * 0.16;
+            this.desiredTargetY = -20 + focusPos.y * 0.16;
+          }
+        }
+      }
+      this.requestRender();
+      return;
+    }
+
+    if (this.isBattleActive && !shouldBeBattle) {
+      this.isBattleActive = false;
+      this.lastSelectedBattleUnitId = null;
+      this.cameraShakeAmount = 0;
+      this.battleArenaLayer.clearArenaMeshes();
+      this.battleArenaLayer.group.visible = false;
+      this.battleArenaData = null;
+      this.cameraYawDeg = 0;
+      this.desiredCameraYawDeg = 0;
+      this.onBattleProjectedMarkers?.([]);
+      this.onBattleTileHover?.(null);
+
+      if (this.appMode !== 'editor') {
+        this.gameWorldLayer.group.visible = true;
+        this.setMap(WORLD_MAPS[state.player.mapId].terrain, {
+          showGrid: false,
+          wireframe: false,
+          textureTable: this.currentTextureTable,
+          extras: null,
+          frameCamera: false,
+        });
+        this.snapCameraToGameMode();
+      }
+    }
+
     this.gameWorldLayer.syncFromGameState(
       state,
       (performance.now() - this.animStartTime) * 0.001,
@@ -442,13 +591,21 @@ export class TerrainSceneController {
     }
   }
 
-  private updateCameraTransform(): void {
+  private updateCameraTransform(shakeX = 0, shakeY = 0): void {
     const pitchRad = THREE.MathUtils.degToRad(this.cameraPitchDeg);
+    const yawRad = THREE.MathUtils.degToRad(this.cameraYawDeg);
     const horizDist = Math.cos(pitchRad) * this.cameraDistance;
     const vertDist = Math.sin(pitchRad) * this.cameraDistance;
 
-    this.camera.position.set(this.targetX, this.targetY - horizDist, vertDist);
-    this.camera.lookAt(this.targetX, this.targetY, 0);
+    const offsetX = Math.sin(yawRad) * horizDist;
+    const offsetY = -Math.cos(yawRad) * horizDist;
+
+    this.camera.position.set(
+      this.targetX + shakeX + offsetX,
+      this.targetY + shakeY + offsetY,
+      vertDist
+    );
+    this.camera.lookAt(this.targetX + shakeX, this.targetY + shakeY, 0);
     this.camera.updateMatrixWorld();
   }
 
@@ -1051,6 +1208,7 @@ export class TerrainSceneController {
   public setCameraParams(distance: number, pitchDeg: number): void {
     this.cameraDistance = Math.max(450, Math.min(8000, distance));
     this.cameraPitchDeg = Math.max(25, Math.min(82, pitchDeg));
+    this.syncDesiredCameraToCurrent();
     this.updateCameraTransform();
     this.requestRender();
   }
@@ -1069,6 +1227,7 @@ export class TerrainSceneController {
       this.cameraDistance = Math.max(1200, Math.min(4500, Math.max(worldW, worldH) * 0.42));
     }
     this.cameraPitchDeg = 56;
+    this.syncDesiredCameraToCurrent();
     this.updateCameraTransform();
     this.requestRender();
   }
@@ -1172,16 +1331,34 @@ export class TerrainSceneController {
       this.lastTickTime = nowMs;
       const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
+      const timeSec = (nowMs - this.animStartTime) * 0.001;
       let keepSteppingGame = false;
       if (this.appMode === 'editor') {
         this.applyKeyboardPan();
+        const edDamp = 1 - Math.exp(-12 * dt);
+        if (Math.abs(this.desiredCameraDistance - this.cameraDistance) > 0.5) {
+          this.cameraDistance += (this.desiredCameraDistance - this.cameraDistance) * edDamp;
+          this.updateCameraTransform();
+          keepSteppingGame = true;
+        }
+      } else if (this.appMode === 'title') {
+        const damp = 1 - Math.exp(-3.5 * dt);
+        this.desiredTargetX = Math.sin(timeSec * 0.16) * 60;
+        this.desiredTargetY = -120 + Math.cos(timeSec * 0.12) * 28;
+        this.desiredCameraYawDeg = Math.sin(timeSec * 0.14) * 14;
+        this.targetX += (this.desiredTargetX - this.targetX) * damp;
+        this.targetY += (this.desiredTargetY - this.targetY) * damp;
+        this.cameraYawDeg += (this.desiredCameraYawDeg - this.cameraYawDeg) * damp;
+        this.cameraDistance += (this.desiredCameraDistance - this.cameraDistance) * damp;
+        this.cameraPitchDeg += (this.desiredCameraPitchDeg - this.cameraPitchDeg) * damp;
+        this.updateCameraTransform();
+        keepSteppingGame = true;
       } else if (this.appMode === 'playing' && this.gameStateSnapshot) {
-        keepSteppingGame = this.stepPlayingMode(dt, (nowMs - this.animStartTime) * 0.001);
+        keepSteppingGame = this.stepPlayingMode(dt, timeSec);
       }
 
       if (this.waterResult && this.waterResult.tileCount > 0) {
-        this.waterResult.material.uniforms.uTime.value =
-          (nowMs - this.animStartTime) * 0.001;
+        this.waterResult.material.uniforms.uTime.value = timeSec;
       }
 
       this.renderer.render(this.scene, this.camera);
@@ -1233,7 +1410,56 @@ export class TerrainSceneController {
     const state = this.gameStateSnapshot;
     if (!state) return false;
 
-    const modalBlocking = Boolean(state.dialogue || state.battle || state.starterModalOpen);
+    if (this.isBattleActive && state.battle) {
+      const anim = this.battleArenaLayer.stepAnimation(dt, timeSec);
+      const newShake = this.battleArenaLayer.consumeCameraShake();
+      if (newShake > 0) {
+        this.cameraShakeAmount = Math.min(1, this.cameraShakeAmount + newShake);
+      }
+
+      const damp = 1 - Math.exp(-10 * dt);
+      const dx = this.desiredTargetX - this.targetX;
+      const dy = this.desiredTargetY - this.targetY;
+      const dDist = this.desiredCameraDistance - this.cameraDistance;
+      const dPitch = this.desiredCameraPitchDeg - this.cameraPitchDeg;
+      const dYaw = this.desiredCameraYawDeg - this.cameraYawDeg;
+
+      this.targetX += dx * damp;
+      this.targetY += dy * damp;
+      this.cameraDistance += dDist * damp;
+      this.cameraPitchDeg += dPitch * damp;
+      this.cameraYawDeg += dYaw * damp;
+
+      let shakeX = 0;
+      let shakeY = 0;
+      if (this.cameraShakeAmount > 0.01) {
+        const amp = this.cameraShakeAmount * 14;
+        shakeX = Math.sin(timeSec * 64) * amp;
+        shakeY = Math.cos(timeSec * 52) * amp * 0.7;
+        this.cameraShakeAmount = Math.max(0, this.cameraShakeAmount - dt * 3.4);
+      }
+
+      this.updateCameraTransform(shakeX, shakeY);
+
+      const width = Math.max(1, this.container.clientWidth);
+      const height = Math.max(1, this.container.clientHeight);
+      this.onBattleProjectedMarkers?.(
+        this.battleArenaLayer.getProjectedMarkers(this.camera, width, height)
+      );
+
+      const camStillSettling =
+        Math.abs(dx) > 0.4 ||
+        Math.abs(dy) > 0.4 ||
+        Math.abs(dDist) > 0.6 ||
+        Math.abs(dPitch) > 0.05 ||
+        Math.abs(dYaw) > 0.05 ||
+        this.cameraShakeAmount > 0.01;
+      return anim || camStillSettling;
+    }
+
+    const modalBlocking = Boolean(
+      state.dialogue || state.battle || state.starterModalOpen || state.incubatorModalOpen
+    );
     let moveX = this.virtualJoyX;
     let moveY = this.virtualJoyY;
 
@@ -1279,19 +1505,24 @@ export class TerrainSceneController {
 
     this.gameWorldLayer.syncFromGameState(state, timeSec, isMoving);
 
-    // Exponential damping camera follow
-    const desiredX = state.player.worldX;
-    const desiredY = state.player.worldY + 40;
-    const dampFactor = 1 - Math.exp(-8 * dt);
+    // Exponential damping camera follow + subtle look-ahead along facing direction
+    const lookAheadX = Math.cos(state.player.facingRad) * 34;
+    const lookAheadY = Math.sin(state.player.facingRad) * 24;
+    const desiredX = state.player.worldX + lookAheadX;
+    const desiredY = state.player.worldY + 40 + lookAheadY;
+    const dampFactor = 1 - Math.exp(-8.5 * dt);
     this.targetX += (desiredX - this.targetX) * dampFactor;
     this.targetY += (desiredY - this.targetY) * dampFactor;
-    this.cameraDistance += (1080 - this.cameraDistance) * dampFactor;
+    this.cameraDistance += (this.playZoomDistance - this.cameraDistance) * dampFactor;
     this.cameraPitchDeg += (46 - this.cameraPitchDeg) * dampFactor;
+    this.cameraYawDeg += (0 - this.cameraYawDeg) * dampFactor;
     this.updateCameraTransform();
 
     const camDiff =
-      Math.abs(desiredX - this.targetX) + Math.abs(desiredY - this.targetY);
-    return isMoving || camDiff > 1.5;
+      Math.abs(desiredX - this.targetX) +
+      Math.abs(desiredY - this.targetY) +
+      Math.abs(this.playZoomDistance - this.cameraDistance);
+    return isMoving || camDiff > 1.2;
   }
 
   private applyKeyboardPan(): void {
@@ -1315,6 +1546,8 @@ export class TerrainSceneController {
       moved = true;
     }
     if (moved) {
+      this.desiredTargetX = this.targetX;
+      this.desiredTargetY = this.targetY;
       this.updateCameraTransform();
     }
   }
@@ -1351,29 +1584,85 @@ export class TerrainSceneController {
     return null;
   }
 
+  private pickBattleTileAtClientXY(clientX: number, clientY: number): { gx: number; gy: number } | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+    const hits = this.raycaster.intersectObjects(this.battleArenaLayer.getRaycastHitMeshes(), false);
+    if (hits.length > 0) {
+      const data = hits[0].object.userData?.battleTile as { gx: number; gy: number } | undefined;
+      if (data) return data;
+    }
+    return null;
+  }
+
+  private tryClickPlayInteractable(clientX: number, clientY: number): boolean {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+    const hits = this.raycaster.intersectObjects(
+      this.gameWorldLayer.getInteractableHitObjects(),
+      true
+    );
+    for (const h of hits) {
+      let cur: THREE.Object3D | null = h.object;
+      while (cur) {
+        const interactId = cur.userData?.gameInteractId as string | undefined;
+        if (interactId) {
+          this.onGameObjectClicked?.(interactId);
+          return true;
+        }
+        cur = cur.parent;
+      }
+    }
+    return false;
+  }
+
   private readonly onPointerDown = (e: PointerEvent): void => {
-    if (this.appMode === 'playing' && e.button === 0) {
-      const rect = this.renderer.domElement.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
-        const hits = this.raycaster.intersectObjects(
-          this.gameWorldLayer.getInteractableHitObjects(),
-          true
-        );
-        for (const h of hits) {
-          let cur: THREE.Object3D | null = h.object;
-          while (cur) {
-            const interactId = cur.userData?.gameInteractId as string | undefined;
-            if (interactId) {
-              this.onGameObjectClicked?.(interactId);
-              return;
-            }
-            cur = cur.parent;
-          }
+    if (e.pointerType === 'touch') {
+      this.activeTouchPointers.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY,
+        startX: e.clientX,
+        startY: e.clientY,
+      });
+      if (this.activeTouchPointers.size === 2) {
+        const pts = Array.from(this.activeTouchPointers.values());
+        this.lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        this.hadMultiTouch = true;
+        this.touchOrbitActive = false;
+        this.isOrbitingBattle = false;
+      } else if (this.activeTouchPointers.size === 1) {
+        this.hadMultiTouch = false;
+        this.touchOrbitActive = false;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+      }
+      return;
+    }
+
+    if (this.appMode === 'playing' && this.isBattleActive) {
+      if (e.button === 1 || e.button === 2) {
+        this.isOrbitingBattle = true;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        return;
+      }
+      if (e.button === 0) {
+        const hitCell = this.pickBattleTileAtClientXY(e.clientX, e.clientY);
+        if (hitCell) {
+          this.onBattleTileClicked?.(hitCell.gx, hitCell.gy);
         }
       }
+      return;
+    }
+
+    if (this.appMode === 'playing' && e.button === 0) {
+      this.tryClickPlayInteractable(e.clientX, e.clientY);
       return;
     }
 
@@ -1522,6 +1811,82 @@ export class TerrainSceneController {
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch' && this.activeTouchPointers.has(e.pointerId)) {
+      const rec = this.activeTouchPointers.get(e.pointerId)!;
+      rec.x = e.clientX;
+      rec.y = e.clientY;
+
+      if (this.activeTouchPointers.size >= 2) {
+        const pts = Array.from(this.activeTouchPointers.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (this.lastPinchDist !== null && dist > 10) {
+          const delta = (this.lastPinchDist - dist) * 3.2;
+          if (this.isBattleActive && this.appMode === 'playing') {
+            this.desiredCameraDistance = Math.max(680, Math.min(2000, this.desiredCameraDistance + delta));
+          } else if (this.appMode === 'playing') {
+            this.playZoomDistance = Math.max(740, Math.min(1650, this.playZoomDistance + delta));
+          } else if (this.appMode === 'editor') {
+            this.desiredCameraDistance = Math.max(450, Math.min(8000, this.desiredCameraDistance + delta));
+          }
+          this.requestRender();
+        }
+        this.lastPinchDist = dist;
+        return;
+      }
+
+      if (this.activeTouchPointers.size === 1 && !this.hadMultiTouch) {
+        const movedFromStart = Math.hypot(e.clientX - rec.startX, e.clientY - rec.startY);
+        const dx = e.clientX - this.lastPointerX;
+        const dy = e.clientY - this.lastPointerY;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+
+        if (this.isBattleActive && this.appMode === 'playing' && movedFromStart > 10) {
+          this.touchOrbitActive = true;
+          this.desiredCameraYawDeg -= dx * 0.42;
+          this.desiredCameraPitchDeg = Math.max(
+            26,
+            Math.min(72, this.desiredCameraPitchDeg + dy * 0.28)
+          );
+          this.requestRender();
+        } else if (this.appMode === 'editor' && movedFromStart > 8 && !this.isGizmoDragging) {
+          const scale = this.cameraDistance / 700;
+          this.targetX -= dx * scale;
+          this.targetY += dy * scale;
+          this.desiredTargetX = this.targetX;
+          this.desiredTargetY = this.targetY;
+          this.updateCameraTransform();
+          this.requestRender();
+        }
+      }
+      return;
+    }
+
+    if (this.isBattleActive && this.appMode === 'playing') {
+      if (this.isOrbitingBattle) {
+        const dx = e.clientX - this.lastPointerX;
+        const dy = e.clientY - this.lastPointerY;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.desiredCameraYawDeg -= dx * 0.35;
+        this.desiredCameraPitchDeg = Math.max(
+          26,
+          Math.min(72, this.desiredCameraPitchDeg + dy * 0.25)
+        );
+        this.requestRender();
+        return;
+      }
+      const now = performance.now();
+      if (now - this.lastBattleMoveRayMs >= 45) {
+        this.lastBattleMoveRayMs = now;
+        const cell = this.pickBattleTileAtClientXY(e.clientX, e.clientY);
+        this.battleArenaLayer.setHoveredCell(cell);
+        this.onBattleTileHover?.(cell);
+        this.requestRender();
+      }
+      return;
+    }
+
     if (this.isGizmoDragging) {
       return;
     }
@@ -1535,6 +1900,8 @@ export class TerrainSceneController {
       const scale = this.cameraDistance / 700;
       this.targetX -= dx * scale;
       this.targetY += dy * scale;
+      this.desiredTargetX = this.targetX;
+      this.desiredTargetY = this.targetY;
       this.updateCameraTransform();
       this.requestRender();
       return;
@@ -1568,8 +1935,38 @@ export class TerrainSceneController {
     }
   };
 
-  private readonly onPointerUp = (): void => {
+  private readonly onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      const rec = this.activeTouchPointers.get(e.pointerId);
+      const wasSingleTap =
+        rec &&
+        !this.hadMultiTouch &&
+        !this.touchOrbitActive &&
+        Math.hypot(e.clientX - rec.startX, e.clientY - rec.startY) <= 12;
+
+      this.activeTouchPointers.delete(e.pointerId);
+      if (this.activeTouchPointers.size < 2) {
+        this.lastPinchDist = null;
+      }
+      if (this.activeTouchPointers.size === 0) {
+        this.touchOrbitActive = false;
+        this.hadMultiTouch = false;
+      }
+
+      if (wasSingleTap && this.appMode === 'playing') {
+        if (this.isBattleActive) {
+          const hitCell = this.pickBattleTileAtClientXY(e.clientX, e.clientY);
+          if (hitCell) {
+            this.onBattleTileClicked?.(hitCell.gx, hitCell.gy);
+          }
+        } else {
+          this.tryClickPlayInteractable(e.clientX, e.clientY);
+        }
+      }
+    }
+
     this.isPanning = false;
+    this.isOrbitingBattle = false;
     if (this.isGizmoDragging) return;
     if (this.activeStroke && this.strokeBeforeVertices) {
       this.onStrokeCommitted?.(this.strokeBeforeVertices, { ...this.editorSettings });
@@ -1580,15 +1977,48 @@ export class TerrainSceneController {
     }
   };
 
+  private readonly onPointerCancel = (e: PointerEvent): void => {
+    this.activeTouchPointers.delete(e.pointerId);
+    if (this.activeTouchPointers.size < 2) {
+      this.lastPinchDist = null;
+    }
+    if (this.activeTouchPointers.size === 0) {
+      this.touchOrbitActive = false;
+      this.hadMultiTouch = false;
+    }
+    this.isPanning = false;
+    this.isOrbitingBattle = false;
+  };
+
   private readonly onWheel = (e: WheelEvent): void => {
     e.preventDefault();
-    this.cameraDistance = Math.max(450, Math.min(8000, this.cameraDistance + e.deltaY * 1.1));
-    this.updateCameraTransform();
+    if (this.appMode === 'playing' && !this.isBattleActive) {
+      this.playZoomDistance = Math.max(740, Math.min(1650, this.playZoomDistance + e.deltaY * 0.65));
+      this.requestRender();
+      return;
+    }
+    const minDist = this.isBattleActive ? 680 : 450;
+    const maxDist = this.isBattleActive ? 2000 : 8000;
+    this.desiredCameraDistance = Math.max(
+      minDist,
+      Math.min(maxDist, this.desiredCameraDistance + e.deltaY * 0.9)
+    );
     this.requestRender();
   };
 
   private readonly onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
+  };
+
+  private readonly onWebGLContextLost = (e: Event): void => {
+    e.preventDefault();
+  };
+
+  private readonly onWebGLContextRestored = (): void => {
+    if (this.disposed) return;
+    this.invalidateTextureCaches();
+    this.buildTerrainMeshes(false);
+    this.requestRender();
   };
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
@@ -1634,6 +2064,11 @@ export class TerrainSceneController {
     this.virtualJoyX = 0;
     this.virtualJoyY = 0;
     this.isPanning = false;
+    this.isOrbitingBattle = false;
+    this.activeTouchPointers.clear();
+    this.lastPinchDist = null;
+    this.touchOrbitActive = false;
+    this.hadMultiTouch = false;
   };
 
   private readonly onVisibilityChange = (): void => {
@@ -1651,9 +2086,12 @@ export class TerrainSceneController {
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerCancel);
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('wheel', this.onWheel, { passive: false });
     dom.addEventListener('contextmenu', this.onContextMenu);
+    dom.addEventListener('webglcontextlost', this.onWebGLContextLost);
+    dom.addEventListener('webglcontextrestored', this.onWebGLContextRestored);
   }
 
   public dispose(): void {
@@ -1669,9 +2107,12 @@ export class TerrainSceneController {
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
     dom.removeEventListener('pointerdown', this.onPointerDown);
     dom.removeEventListener('wheel', this.onWheel);
     dom.removeEventListener('contextmenu', this.onContextMenu);
+    dom.removeEventListener('webglcontextlost', this.onWebGLContextLost);
+    dom.removeEventListener('webglcontextrestored', this.onWebGLContextRestored);
 
     if (this.overlayResult) {
       this.overlayResult.dispose();
@@ -1682,6 +2123,7 @@ export class TerrainSceneController {
     this.transformControls.dispose();
     this.selectionFeedback.dispose();
     this.gameWorldLayer.dispose();
+    this.battleArenaLayer.dispose();
 
     for (const rec of this.placedObjectRecords) {
       for (const d of rec.disposables) d.dispose();

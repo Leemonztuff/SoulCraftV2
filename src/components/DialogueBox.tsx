@@ -23,7 +23,7 @@ export const DialogueBox: React.FC<DialogueBoxProps> = ({ dialogue, onAdvance })
       aria-label={`Diálogo con ${current.speaker}`}
       className="fixed inset-x-3 bottom-4 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 sm:w-full sm:max-w-2xl z-30 pointer-events-auto"
     >
-      <div className="rounded-2xl bg-slate-950/95 border-2 border-amber-500/70 shadow-2xl p-4 sm:p-5">
+      <div className="animate-fade-in-up rounded-2xl bg-slate-950/95 border-2 border-amber-500/70 shadow-2xl p-4 sm:p-5">
         <div className="flex items-center justify-between gap-2 mb-2">
           <div className="flex items-center gap-2 text-xs">
             <span className="font-display font-bold text-base text-amber-400">

@@ -3,31 +3,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { formatLootSummary } from './alchemy';
 import {
   CREATURE_SPECIES,
-  MOVES_DB,
-  SPECIES_BY_ID,
-  WILD_ROUTE_1_SPECIES,
-  calculateMoveDamage,
   createCreatureInstance,
+  createEmptySeedsRecord,
+  createEmptySolutionsRecord,
 } from './pokedexData';
 import { WORLD_MAPS, isPointInTallGrass } from './maps';
 import {
-  BattleLogEntry,
-  BattleState,
-  CreatureInstance,
+  createRivalTacticalBattle,
+  createWildTacticalBattle,
+} from './tacticalBattle';
+import {
   GameState,
   InteractablePlacement,
   MapId,
   NpcPlacement,
   PokedexEntryStatus,
   QuestStage,
+  SeedItemId,
+  SolutionItemId,
 } from './types';
-
-let logSeq = 1;
-function makeLog(text: string, tone: BattleLogEntry['tone'] = 'neutral'): BattleLogEntry {
-  return { id: logSeq++, text, tone };
-}
 
 export function createInitialPokedex(): Record<string, PokedexEntryStatus> {
   const dex: Record<string, PokedexEntryStatus> = {};
@@ -52,9 +49,14 @@ export function createInitialGameState(): GameState {
     inventory: {
       pokeballs: 0,
       potions: 0,
+      gold: 100,
+      seeds: createEmptySeedsRecord(),
+      solutions: createEmptySolutionsRecord(),
+      inheritedSeeds: [],
     },
     pokedex: createInitialPokedex(),
     starterModalOpen: false,
+    incubatorModalOpen: false,
     dialogue: null,
     battle: null,
     bannerMessage: null,
@@ -80,13 +82,13 @@ export function getQuestObjectiveText(stage: QuestStage): { title: string; hint:
       };
     case 'acquire_items':
       return {
-        title: 'Recoge Pokébolas y Pociones',
-        hint: 'Abre el Cofre de Suministros (derecha de la plaza).',
+        title: 'Recoge Semillas y Soluciones',
+        hint: 'Abre el Cofre de Suministros (derecha de la plaza) y prueba la Incubadora.',
       };
     case 'rival_battle':
       return {
-        title: 'Duelo 1 vs 1 contra Rival Espejo',
-        hint: 'Avanza al norte hacia el portón y enfrenta al Rival Espejo.',
+        title: 'Duelo Táctico contra Rival Espejo',
+        hint: 'Avanza al norte hacia el portón y vence al Ruler rival en el tablero.',
       };
     case 'discover_route_1':
       return {
@@ -95,13 +97,13 @@ export function getQuestObjectiveText(stage: QuestStage): { title: string; hint:
       };
     case 'wild_encounter':
       return {
-        title: 'Captura un Pokémon salvaje',
-        hint: 'Camina por la Hierba Alta en Ruta 1 Norte y usa una Pokébola.',
+        title: 'Combate en Hierba Alta por Semillas',
+        hint: 'Camina por la Hierba Alta en Ruta 1 Norte, pelea y obtén Semillas y Soluciones.',
       };
     case 'completed':
       return {
-        title: 'Vertical Slice completado',
-        hint: 'Explora Ruta 1 Norte, completa tu Pokédex o abre el Editor de Mapas.',
+        title: 'Maestro Ruler & Alquimista',
+        hint: 'Incuba nuevas generaciones, haz renacer semillas o edita el terreno 3D.',
       };
   }
 }
@@ -157,7 +159,8 @@ export function findNearestInteractable(state: GameState): NearbyInteractionTarg
           state.questStage !== 'choose_starter' &&
           state.questStage !== 'acquire_items';
         actionLabel = chestOpened ? 'Examinar' : 'Abrir Cofre';
-      } else if (item.kind === 'portal_north') actionLabel = 'Ir a Ruta 1';
+      } else if (item.kind === 'incubator') actionLabel = 'Incubar / Renacer';
+      else if (item.kind === 'portal_north') actionLabel = 'Ir a Ruta 1';
       else if (item.kind === 'portal_south') actionLabel = 'Ir a Pueblo';
       else if (item.kind === 'heal_fountain') actionLabel = 'Curar Equipo';
 
@@ -176,7 +179,7 @@ export function findNearestInteractable(state: GameState): NearbyInteractionTarg
 }
 
 export function interactWithTarget(state: GameState, target: NearbyInteractionTarget): GameState {
-  if (state.dialogue || state.battle || state.starterModalOpen) {
+  if (state.dialogue || state.battle || state.starterModalOpen || state.incubatorModalOpen) {
     return state;
   }
 
@@ -195,7 +198,7 @@ export function interactWithTarget(state: GameState, target: NearbyInteractionTa
                 {
                   speaker: 'Mesa de Iniciales',
                   role: 'Laboratorio Brisa',
-                  text: `Ya elegiste a ${state.party[0].nickname}. ¡Cuida bien de tu compañero!`,
+                  text: `Ya elegiste a ${state.party[0].nickname}. Puedes incubar más compañeros en la Incubadora Alquímica junto a la tienda.`,
                 },
               ],
               currentIndex: 0,
@@ -217,7 +220,12 @@ export function interactWithTarget(state: GameState, target: NearbyInteractionTa
       }
 
       case 'supply_chest': {
-        if (state.inventory.pokeballs > 0 || state.questStage === 'rival_battle' || state.questStage === 'discover_route_1' || state.questStage === 'wild_encounter' || state.questStage === 'completed') {
+        if (
+          state.questStage === 'rival_battle' ||
+          state.questStage === 'discover_route_1' ||
+          state.questStage === 'wild_encounter' ||
+          state.questStage === 'completed'
+        ) {
           return {
             ...state,
             dialogue: {
@@ -225,7 +233,7 @@ export function interactWithTarget(state: GameState, target: NearbyInteractionTa
                 {
                   speaker: 'Cofre de Suministros',
                   role: 'Objeto de Pueblo Brisa',
-                  text: 'El cofre ya fue recogido. Llevas tus Pokébolas y Pociones en la Mochila.',
+                  text: 'Ya recogiste las Semillas, Soluciones y Pociones iniciales.',
                 },
               ],
               currentIndex: 0,
@@ -234,6 +242,13 @@ export function interactWithTarget(state: GameState, target: NearbyInteractionTa
           };
         }
         return collectStarterSupplies(state);
+      }
+
+      case 'incubator': {
+        return {
+          ...state,
+          incubatorModalOpen: true,
+        };
       }
 
       case 'heal_fountain': {
@@ -245,7 +260,7 @@ export function interactWithTarget(state: GameState, target: NearbyInteractionTa
                 {
                   speaker: 'Fuente Curativa',
                   role: 'Plaza Central',
-                  text: 'El agua cristalina de Pueblo Brisa restaura por completo a cualquier equipo Pokémon.',
+                  text: 'El agua cristalina restaura PS y PP de tu escuadrón antes de cada batalla táctica.',
                 },
               ],
               currentIndex: 0,
@@ -255,7 +270,7 @@ export function interactWithTarget(state: GameState, target: NearbyInteractionTa
         }
         return {
           ...healParty(state),
-          toastMessage: '¡Tu equipo recuperó todos sus PS en la Fuente Curativa!',
+          toastMessage: '¡Tu escuadrón recuperó todos sus PS en la Fuente Curativa!',
         };
       }
 
@@ -267,12 +282,15 @@ export function interactWithTarget(state: GameState, target: NearbyInteractionTa
               lines: [
                 {
                   speaker: 'Rival Espejo',
-                  role: 'Guardia del Portón Norte',
-                  text: '¡Alto ahí! Antes de cruzar hacia Ruta 1 Norte debes demostrar tu nivel en un duelo 1 vs 1 conmigo.',
+                  role: 'Ruler del Portón Norte',
+                  text: '¡Alto ahí! Antes de cruzar hacia Ruta 1 Norte debes vencerme en un combate táctico por casillas.',
                 },
               ],
               currentIndex: 0,
-              onFinishAction: state.party.length > 0 && state.inventory.pokeballs > 0 ? 'start_rival_battle' : 'none',
+              onFinishAction:
+                state.party.length > 0 && state.questStage !== 'acquire_items'
+                  ? 'start_rival_battle'
+                  : 'none',
             },
           };
         }
@@ -297,13 +315,13 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
           lines: [
             {
               speaker: 'Prof. Roble',
-              role: 'Guía de Pueblo Brisa',
-              text: '¡Bienvenido a Pueblo Brisa! Usa el joystick o WASD para moverte por la aldea.',
+              role: 'Maestro Ruler de Pueblo Brisa',
+              text: '¡Bienvenido, joven Ruler! En este mundo combates junto a tus monstruos sobre tableros tácticos usando AP, orbes y flanqueos.',
             },
             {
               speaker: 'Prof. Roble',
-              role: 'Guía de Pueblo Brisa',
-              text: 'Tu aventura empieza eligiendo uno de los 3 compañeros iniciales en la Mesa de Iniciales (oeste de la plaza).',
+              role: 'Maestro Ruler de Pueblo Brisa',
+              text: 'Elige tu primer compañero en la Mesa de Iniciales (oeste de la plaza). Cuando su ciclo vital acabe, ¡podrá renacer en una Semilla más fuerte!',
             },
           ],
           currentIndex: 0,
@@ -319,8 +337,8 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
           lines: [
             {
               speaker: 'Prof. Roble',
-              role: 'Guía de Pueblo Brisa',
-              text: '¿Listo para conocer a Pyrokit, Aquafin y Verdillo? Te abro la Mesa de Iniciales ahora mismo.',
+              role: 'Maestro Ruler de Pueblo Brisa',
+              text: '¿Listo para elegir entre Pyrokit, Aquafin o Verdillo? Te abro la Mesa de Iniciales.',
             },
           ],
           currentIndex: 0,
@@ -336,8 +354,8 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
           lines: [
             {
               speaker: 'Prof. Roble',
-              role: 'Guía de Pueblo Brisa',
-              text: `¡Excelente elección con ${state.party[0]?.nickname ?? 'tu compañero'}! Ahora recoge 5 Pokébolas y 3 Pociones en el Cofre de Suministros (este de la plaza).`,
+              role: 'Maestro Ruler de Pueblo Brisa',
+              text: `¡Buena elección con ${state.party[0]?.nickname ?? 'tu compañero'}! Recoge tus Semillas, Soluciones y Pociones en el Cofre de Suministros (este de la plaza).`,
             },
           ],
           currentIndex: 0,
@@ -353,8 +371,8 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
           lines: [
             {
               speaker: 'Prof. Roble',
-              role: 'Guía de Pueblo Brisa',
-              text: 'Ya tienes tu equipo y suministros. Habla con Rival Espejo junto al portón norte para tu primera batalla 1 vs 1.',
+              role: 'Maestro Ruler de Pueblo Brisa',
+              text: 'Consejo: puedes incubar otra semilla en la Incubadora Alquímica (junto a la tienda) antes de retar a Rival Espejo en el portón norte.',
             },
           ],
           currentIndex: 0,
@@ -369,8 +387,8 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
         lines: [
           {
             speaker: 'Prof. Roble',
-            role: 'Guía de Pueblo Brisa',
-            text: 'He restaurado la energía de tu equipo. ¡Sigue explorando la Ruta 1 Norte y completa tu Pokédex!',
+            role: 'Maestro Ruler de Pueblo Brisa',
+            text: 'He curado a tu escuadrón. Recuerda recolectar Semillas y Soluciones en la hierba alta de Ruta 1 Norte y experimentar con la Temperatura en la Incubadora.',
           },
         ],
         currentIndex: 0,
@@ -387,8 +405,8 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
           lines: [
             {
               speaker: 'Rival Espejo',
-              role: 'Entrenador Desafiante',
-              text: 'Aún no tienes ningún Pokémon. Elige tu inicial en la plaza antes de desafiarme.',
+              role: 'Ruler Desafiante',
+              text: 'Un Ruler sin monstruos no puede invocar en el tablero. Elige tu inicial primero.',
             },
           ],
           currentIndex: 0,
@@ -404,8 +422,8 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
           lines: [
             {
               speaker: 'Rival Espejo',
-              role: 'Entrenador Desafiante',
-              text: '¡No tan rápido! Recoge primero tus Pokébolas y Pociones del Cofre de Suministros para un duelo justo.',
+              role: 'Ruler Desafiante',
+              text: 'Recoge primero tus Semillas, Soluciones y Pociones del Cofre de Suministros para un combate táctico justo.',
             },
           ],
           currentIndex: 0,
@@ -415,15 +433,15 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
     }
 
     if (!state.defeatedRival) {
-      const starterName = state.party[0]?.nickname ?? 'tu inicial';
+      const starterName = state.party[0]?.nickname ?? 'tu monstruo';
       return {
         ...state,
         dialogue: {
           lines: [
             {
               speaker: 'Rival Espejo',
-              role: 'Entrenador Desafiante',
-              text: `¡Así que elegiste a ${starterName}! Yo entreno a su reflejo exacto. ¡Veamos quién domina mejor el combate 1 vs 1!`,
+              role: 'Ruler Desafiante',
+              text: `¡Así que comandas a ${starterName}! Veamos quién posiciona mejor sus flancos y protege a su Ruler en el tablero 7×7.`,
             },
           ],
           currentIndex: 0,
@@ -438,8 +456,8 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
         lines: [
           {
             speaker: 'Rival Espejo',
-            role: 'Entrenador Desafiante',
-            text: 'Buen combate. El portón hacia la Ruta 1 Norte está abierto. ¡Prueba capturar un Pokémon salvaje en la hierba alta!',
+            role: 'Ruler Desafiante',
+            text: 'Gran táctica. El portón hacia Ruta 1 Norte está libre: entra en la hierba alta para combatir por Semillas y Soluciones.',
           },
         ],
         currentIndex: 0,
@@ -456,12 +474,12 @@ function buildNpcDialogue(state: GameState, npcId: string): GameState {
           {
             speaker: 'Guía Maya',
             role: 'Exploradora de Ruta 1',
-            text: '¡Bienvenido a Ruta 1 Norte! Camina entre la hierba alta brillante para encontrar Pokémon salvajes.',
+            text: '¡Bienvenido a Ruta 1 Norte! La hierba alta está llena de manadas salvajes.',
           },
           {
             speaker: 'Guía Maya',
             role: 'Exploradora de Ruta 1',
-            text: 'En tu primer encuentro, abre Mochila y lanza una Pokébola: ¡la captura está asegurada!',
+            text: 'Al vencerlas en combate táctico soltarán Semillas y Soluciones para tu Incubadora. ¡Vigila el Ciclo de Vida de tus monstruos!',
           },
         ],
         currentIndex: 0,
@@ -500,6 +518,11 @@ export function advanceDialogue(state: GameState): GameState {
         ...cleared,
         starterModalOpen: true,
       };
+    case 'open_incubator':
+      return {
+        ...cleared,
+        incubatorModalOpen: true,
+      };
     case 'grant_supply_items':
       return collectStarterSupplies(cleared);
     case 'start_rival_battle':
@@ -517,7 +540,7 @@ export function advanceDialogue(state: GameState): GameState {
 
 export function chooseStarter(state: GameState, speciesId: string): GameState {
   if (state.party.length > 0) return state;
-  const starter = createCreatureInstance(speciesId, 5);
+  const starter = createCreatureInstance(speciesId, 5, { temperament: 'Leal', generation: 1 });
   return {
     ...state,
     party: [starter],
@@ -527,7 +550,7 @@ export function chooseStarter(state: GameState, speciesId: string): GameState {
     },
     starterModalOpen: false,
     questStage: 'acquire_items',
-    toastMessage: `¡${starter.nickname} se unió a tu equipo! Ahora abre el Cofre de Suministros.`,
+    toastMessage: `¡${starter.nickname} se unió a tu equipo! Abre el Cofre de Suministros.`,
   };
 }
 
@@ -538,11 +561,24 @@ export function collectStarterSupplies(state: GameState): GameState {
   return {
     ...state,
     inventory: {
-      pokeballs: state.inventory.pokeballs + 5,
+      ...state.inventory,
+      pokeballs: state.inventory.pokeballs + 3,
       potions: state.inventory.potions + 3,
+      gold: state.inventory.gold + 120,
+      seeds: {
+        ...state.inventory.seeds,
+        semilla_brasa: (state.inventory.seeds.semilla_brasa ?? 0) + 1,
+        semilla_marea: (state.inventory.seeds.semilla_marea ?? 0) + 1,
+        semilla_brote: (state.inventory.seeds.semilla_brote ?? 0) + 1,
+      },
+      solutions: {
+        ...state.inventory.solutions,
+        sol_vital: (state.inventory.solutions.sol_vital ?? 0) + 1,
+        sol_furia: (state.inventory.solutions.sol_furia ?? 0) + 1,
+      },
     },
     questStage: nextStage,
-    toastMessage: '¡Obtuviste 5× Pokébola y 3× Poción! Habla con Rival Espejo al norte.',
+    toastMessage: '¡Obtuviste 3 Semillas, 2 Soluciones, 3× Poción y 120 Oro!',
   };
 }
 
@@ -562,7 +598,7 @@ export function usePotionOutOfBattle(state: GameState, partyIndex: number): Game
   const target = state.party[partyIndex];
   if (!target || target.currentHp >= target.maxHp) return state;
 
-  const healedHp = Math.min(target.maxHp, target.currentHp + 15);
+  const healedHp = Math.min(target.maxHp, target.currentHp + 18);
   const nextParty = state.party.map((c, idx) =>
     idx === partyIndex ? { ...c, currentHp: healedHp } : c
   );
@@ -579,31 +615,8 @@ export function usePotionOutOfBattle(state: GameState, partyIndex: number): Game
 }
 
 export function startRivalBattle(state: GameState): GameState {
-  const playerLead = state.party[0];
-  if (!playerLead) return state;
-
-  // Mirror NPC fields the exact mirror species at Lv. 4 (balanced 1v1 duel)
-  const mirrorEnemy = createCreatureInstance(playerLead.speciesId, 4, {
-    customHp: Math.max(16, playerLead.maxHp - 4),
-    uid: `rival_mirror_${Date.now()}`,
-  });
-  mirrorEnemy.nickname = `${SPECIES_BY_ID[playerLead.speciesId].name} Espejo`;
-
-  const battle: BattleState = {
-    kind: 'rival_mirror',
-    trainerName: 'Rival Espejo',
-    guaranteedCapture: false,
-    enemy: mirrorEnemy,
-    activePartyIndex: 0,
-    phase: 'command',
-    captureStage: 'idle',
-    turnCount: 1,
-    logs: [
-      makeLog(`¡Rival Espejo envió a ${mirrorEnemy.nickname} (Nv.${mirrorEnemy.level})!`, 'system'),
-      makeLog(`¡Adelante, ${playerLead.nickname}! Elige tu movimiento o usa una Poción.`, 'player'),
-    ],
-  };
-
+  if (state.party.length === 0) return state;
+  const battle = createRivalTacticalBattle(state);
   return {
     ...state,
     dialogue: null,
@@ -615,315 +628,20 @@ export function startWildEncounter(
   state: GameState,
   forcedSpeciesId?: string
 ): GameState {
-  if (state.party.length === 0 || state.battle) return state;
-  const isFirstWild = !state.firstWildCaught;
-  const speciesPool = WILD_ROUTE_1_SPECIES;
-  const chosenSpecies =
-    forcedSpeciesId && SPECIES_BY_ID[forcedSpeciesId]
-      ? SPECIES_BY_ID[forcedSpeciesId]
-      : isFirstWild
-        ? speciesPool[0] // Brizave on first encounter
-        : speciesPool[Math.floor(Math.random() * speciesPool.length)];
+  if (!state.party.some((p) => p.currentHp > 0) || state.battle) return state;
+  const battle = createWildTacticalBattle(state, forcedSpeciesId);
 
-  const wildCreature = createCreatureInstance(chosenSpecies.id, 3, {
-    uid: `wild_${chosenSpecies.id}_${Date.now()}`,
-  });
-
-  const battle: BattleState = {
-    kind: 'wild',
-    trainerName: null,
-    guaranteedCapture: isFirstWild,
-    enemy: wildCreature,
-    activePartyIndex: 0,
-    phase: 'command',
-    captureStage: 'idle',
-    turnCount: 1,
-    logs: [
-      makeLog(`¡Un ${wildCreature.nickname} salvaje (Nv.${wildCreature.level}) apareció entre la hierba!`, 'system'),
-      makeLog(
-        isFirstWild
-          ? 'Consejo: Abre Mochila y lanza una Pokébola (captura asegurada en este primer encuentro).'
-          : 'Puedes debilitarlo o lanzar una Pokébola desde Mochila.',
-        'capture'
-      ),
-    ],
-  };
-
-  return {
-    ...state,
-    pokedex: {
-      ...state.pokedex,
-      [chosenSpecies.id]: {
-        seen: true,
-        caught: state.pokedex[chosenSpecies.id]?.caught ?? false,
-      },
-    },
-    battle,
-  };
-}
-
-function applyEnemyCounterAttack(
-  playerCreature: CreatureInstance,
-  enemy: CreatureInstance,
-  logs: BattleLogEntry[],
-  rngRoll = 0.95
-): { nextPlayer: CreatureInstance; nextEnemy: CreatureInstance; defeated: boolean } {
-  const enemyMoveSlot = enemy.moves[0];
-  const enemyMove = MOVES_DB[enemyMoveSlot.moveId];
-  const { damage, effectiveness } = calculateMoveDamage(enemy, playerCreature, enemyMove, rngRoll);
-  const nextHp = Math.max(0, playerCreature.currentHp - damage);
-
-  logs.push(
-    makeLog(
-      `${enemy.nickname} usó ${enemyMove.name} (-${damage} PS${effectiveness > 1 ? ', ¡muy eficaz!' : ''}).`,
-      'enemy'
-    )
-  );
-
-  return {
-    nextPlayer: { ...playerCreature, currentHp: nextHp },
-    nextEnemy: enemy,
-    defeated: nextHp <= 0,
-  };
-}
-
-export function executeBattleMove(
-  state: GameState,
-  moveIndex: number,
-  rngRoll = 0.95
-): GameState {
-  const battle = state.battle;
-  if (!battle || battle.phase !== 'command') return state;
-
-  const activeIdx = battle.activePartyIndex;
-  const playerCreature = state.party[activeIdx];
-  if (!playerCreature || playerCreature.currentHp <= 0) return state;
-
-  const moveState = playerCreature.moves[moveIndex];
-  if (!moveState || moveState.currentPp <= 0) return state;
-  const moveDef = MOVES_DB[moveState.moveId];
-
-  const logs = [...battle.logs];
-  const { damage, effectiveness } = calculateMoveDamage(
-    playerCreature,
-    battle.enemy,
-    moveDef,
-    rngRoll
-  );
-  const nextEnemyHp = Math.max(0, battle.enemy.currentHp - damage);
-
-  const updatedMoves = playerCreature.moves.map((m, i) =>
-    i === moveIndex ? { ...m, currentPp: Math.max(0, m.currentPp - 1) } : m
-  );
-  let nextPlayer: CreatureInstance = { ...playerCreature, moves: updatedMoves };
-  let nextEnemy: CreatureInstance = { ...battle.enemy, currentHp: nextEnemyHp };
-
-  logs.push(
-    makeLog(
-      `¡${nextPlayer.nickname} usó ${moveDef.name}! Causó ${damage} de daño${effectiveness > 1 ? ' (¡Muy eficaz!)' : effectiveness < 1 ? ' (No muy eficaz)' : ''}.`,
-      'player'
-    )
-  );
-
-  if (nextEnemyHp <= 0) {
-    logs.push(makeLog(`¡${nextEnemy.nickname} se debilitó!`, 'system'));
-    // Gain XP
-    const gainedXp = battle.kind === 'rival_mirror' ? 28 : 18;
-    const totalXp = nextPlayer.xp + gainedXp;
-    const leveledUp = totalXp >= nextPlayer.nextLevelXp;
-    nextPlayer = leveledUp
-      ? {
-          ...nextPlayer,
-          level: nextPlayer.level + 1,
-          xp: totalXp - nextPlayer.nextLevelXp,
-          nextLevelXp: (nextPlayer.level + 1) * 20,
-          maxHp: nextPlayer.maxHp + 3,
-          currentHp: Math.min(nextPlayer.maxHp + 3, nextPlayer.currentHp + 3),
-          attack: nextPlayer.attack + 2,
-          defense: nextPlayer.defense + 1,
-          speed: nextPlayer.speed + 2,
-        }
-      : { ...nextPlayer, xp: totalXp };
-
-    if (leveledUp) {
-      logs.push(makeLog(`¡${nextPlayer.nickname} subió al nivel ${nextPlayer.level}!`, 'system'));
+  const nextDex = { ...state.pokedex };
+  for (const u of battle.units) {
+    if (u.team === 'enemy' && u.speciesId && nextDex[u.speciesId]) {
+      nextDex[u.speciesId] = { ...nextDex[u.speciesId], seen: true };
     }
-
-    const nextParty = state.party.map((c, idx) => (idx === activeIdx ? nextPlayer : c));
-    return {
-      ...state,
-      party: nextParty,
-      battle: {
-        ...battle,
-        enemy: nextEnemy,
-        phase: 'victory',
-        logs: logs.slice(-6),
-      },
-    };
-  }
-
-  const counter = applyEnemyCounterAttack(nextPlayer, nextEnemy, logs, rngRoll);
-  nextPlayer = counter.nextPlayer;
-  const nextParty = state.party.map((c, idx) => (idx === activeIdx ? nextPlayer : c));
-
-  if (counter.defeated) {
-    logs.push(makeLog(`¡${nextPlayer.nickname} cayó debilitado!`, 'enemy'));
-    return {
-      ...state,
-      party: nextParty,
-      battle: {
-        ...battle,
-        enemy: nextEnemy,
-        phase: 'defeat',
-        logs: logs.slice(-6),
-      },
-    };
   }
 
   return {
     ...state,
-    party: nextParty,
-    battle: {
-      ...battle,
-      enemy: nextEnemy,
-      turnCount: battle.turnCount + 1,
-      logs: logs.slice(-6),
-    },
-  };
-}
-
-export function usePotionInBattle(state: GameState): GameState {
-  const battle = state.battle;
-  if (!battle || battle.phase !== 'command' || state.inventory.potions <= 0) return state;
-
-  const activeIdx = battle.activePartyIndex;
-  const playerCreature = state.party[activeIdx];
-  if (!playerCreature || playerCreature.currentHp >= playerCreature.maxHp) return state;
-
-  const logs = [...battle.logs];
-  const healed = Math.min(playerCreature.maxHp, playerCreature.currentHp + 15);
-  let nextPlayer: CreatureInstance = { ...playerCreature, currentHp: healed };
-  logs.push(makeLog(`Usaste Poción en ${nextPlayer.nickname} (PS ${healed}/${nextPlayer.maxHp}).`, 'player'));
-
-  const counter = applyEnemyCounterAttack(nextPlayer, battle.enemy, logs);
-  nextPlayer = counter.nextPlayer;
-  const nextParty = state.party.map((c, idx) => (idx === activeIdx ? nextPlayer : c));
-
-  return {
-    ...state,
-    party: nextParty,
-    inventory: {
-      ...state.inventory,
-      potions: state.inventory.potions - 1,
-    },
-    battle: {
-      ...battle,
-      phase: counter.defeated ? 'defeat' : 'command',
-      turnCount: battle.turnCount + 1,
-      logs: logs.slice(-6),
-    },
-  };
-}
-
-export function throwPokeballInBattle(
-  state: GameState,
-  opts?: { instantResolve?: boolean }
-): GameState {
-  const battle = state.battle;
-  if (!battle || battle.phase !== 'command') return state;
-
-  if (battle.kind === 'rival_mirror') {
-    return {
-      ...state,
-      battle: {
-        ...battle,
-        logs: [
-          ...battle.logs,
-          makeLog('¡No puedes lanzar Pokébolas al Pokémon de otro entrenador!', 'system'),
-        ].slice(-6),
-      },
-    };
-  }
-
-  if (state.inventory.pokeballs <= 0) {
-    return {
-      ...state,
-      battle: {
-        ...battle,
-        logs: [...battle.logs, makeLog('No te quedan Pokébolas en la Mochila.', 'system')].slice(-6),
-      },
-    };
-  }
-
-  const nextInventory = {
-    ...state.inventory,
-    pokeballs: state.inventory.pokeballs - 1,
-  };
-
-  if (!opts?.instantResolve) {
-    return {
-      ...state,
-      inventory: nextInventory,
-      battle: {
-        ...battle,
-        phase: 'animating_capture',
-        captureStage: 'shaking',
-        logs: [
-          ...battle.logs,
-          makeLog(`¡Lanzaste una Pokébola hacia ${battle.enemy.nickname}!`, 'capture'),
-        ].slice(-6),
-      },
-    };
-  }
-
-  return resolvePokeballCapture({
-    ...state,
-    inventory: nextInventory,
-  });
-}
-
-export function resolvePokeballCapture(state: GameState): GameState {
-  const battle = state.battle;
-  if (!battle) return state;
-
-  // First wild encounter is always guaranteed capture; subsequent wild encounters in this vertical slice also succeed cleanly
-  const hpRatio = battle.enemy.currentHp / Math.max(1, battle.enemy.maxHp);
-  const captured = battle.guaranteedCapture || hpRatio <= 1.0;
-
-  if (!captured) {
-    return {
-      ...state,
-      battle: {
-        ...battle,
-        phase: 'command',
-        captureStage: 'idle',
-        logs: [...battle.logs, makeLog(`¡${battle.enemy.nickname} escapó de la Pokébola!`, 'enemy')].slice(-6),
-      },
-    };
-  }
-
-  const caughtSpeciesId = battle.enemy.speciesId;
-  const nextParty =
-    state.party.length < 6 ? [...state.party, { ...battle.enemy }] : state.party;
-
-  return {
-    ...state,
-    party: nextParty,
-    pokedex: {
-      ...state.pokedex,
-      [caughtSpeciesId]: { seen: true, caught: true },
-    },
-    firstWildCaught: true,
-    questStage: state.questStage === 'wild_encounter' ? 'completed' : state.questStage,
-    battle: {
-      ...battle,
-      phase: 'caught',
-      captureStage: 'caught',
-      logs: [
-        ...battle.logs,
-        makeLog(`¡${battle.enemy.nickname} fue capturado y registrado en la Pokédex!`, 'capture'),
-      ].slice(-6),
-    },
+    pokedex: nextDex,
+    battle,
   };
 }
 
@@ -935,14 +653,17 @@ export function fleeWildBattle(state: GameState): GameState {
       ...state,
       battle: {
         ...battle,
-        logs: [...battle.logs, makeLog('¡No puedes huir de un duelo contra entrenador!', 'system')].slice(-6),
+        logs: [
+          ...battle.logs,
+          { id: Date.now(), text: '¡No puedes huir de un duelo contra otro Ruler!', tone: 'system' as const },
+        ].slice(-6),
       },
     };
   }
   return {
     ...state,
     battle: null,
-    toastMessage: 'Escapaste sin problemas.',
+    toastMessage: 'Te retiraste del combate táctico.',
   };
 }
 
@@ -950,9 +671,62 @@ export function finishBattle(state: GameState): GameState {
   const battle = state.battle;
   if (!battle) return state;
 
+  // Apply any reborn seeds earned during battle & remove reborn creatures from party
+  const rebornNames = new Set(battle.rebornDuringBattle.map((s) => s.originNickname));
+  const rebornByUid = new Set<string>();
+  for (const c of state.party) {
+    if (rebornNames.has(c.nickname) && !battle.units.some((u) => u.partyUid === c.uid && u.hp > 0)) {
+      rebornByUid.add(c.uid);
+    }
+  }
+
+  const syncedParty = state.party
+    .filter((c) => !rebornByUid.has(c.uid))
+    .map((c) => {
+      const unit = battle.units.find((u) => u.partyUid === c.uid);
+      if (!unit) return c;
+      let next = {
+        ...c,
+        currentHp: Math.max(1, Math.min(c.maxHp, unit.hp)),
+        lifespan: Math.max(1, unit.lifespan),
+        moves: unit.moves.map((m) => ({ ...m })),
+      };
+      if (battle.phase === 'victory' && battle.pendingDrops.xp > 0) {
+        const totalXp = next.xp + battle.pendingDrops.xp;
+        if (totalXp >= next.nextLevelXp) {
+          next = {
+            ...next,
+            level: next.level + 1,
+            xp: totalXp - next.nextLevelXp,
+            nextLevelXp: (next.level + 1) * 20,
+            maxHp: next.maxHp + 3,
+            currentHp: Math.min(next.maxHp + 3, next.currentHp + 3),
+            attack: next.attack + 2,
+            defense: next.defense + 1,
+            speed: next.speed + 2,
+          };
+        } else {
+          next = { ...next, xp: totalXp };
+        }
+      }
+      return next;
+    });
+
+  const nextInheritedSeeds = [
+    ...state.inventory.inheritedSeeds,
+    ...battle.rebornDuringBattle,
+  ];
+
   if (battle.phase === 'defeat') {
     const pueblo = WORLD_MAPS.pueblo_brisa;
-    const healed = healParty(state);
+    const healed = healParty({
+      ...state,
+      party: syncedParty,
+      inventory: {
+        ...state.inventory,
+        inheritedSeeds: nextInheritedSeeds,
+      },
+    });
     return {
       ...healed,
       battle: null,
@@ -962,49 +736,84 @@ export function finishBattle(state: GameState): GameState {
         worldY: pueblo.spawnY,
         facingRad: pueblo.spawnFacingRad,
       },
-      toastMessage: 'Tu equipo fue restaurado en Pueblo Brisa. ¡Inténtalo de nuevo!',
+      toastMessage:
+        nextInheritedSeeds.length > state.inventory.inheritedSeeds.length
+          ? 'Tu Ruler volvió a Pueblo Brisa con Semillas Renacidas conservadas.'
+          : 'Tu Ruler fue restaurado en Pueblo Brisa. ¡Inténtalo de nuevo!',
     };
   }
 
+  // Merge Victory Drops (Seeds, Solutions, Gold)
+  const nextSeeds = { ...state.inventory.seeds };
+  for (const [k, count] of Object.entries(battle.pendingDrops.seeds)) {
+    const sid = k as SeedItemId;
+    nextSeeds[sid] = (nextSeeds[sid] ?? 0) + (count ?? 0);
+  }
+  const nextSolutions = { ...state.inventory.solutions };
+  for (const [k, count] of Object.entries(battle.pendingDrops.solutions)) {
+    const solid = k as SolutionItemId;
+    nextSolutions[solid] = (nextSolutions[solid] ?? 0) + (count ?? 0);
+  }
+
+  const nextDex = { ...state.pokedex };
+  for (const u of battle.units) {
+    if (u.team === 'enemy' && u.speciesId && nextDex[u.speciesId]) {
+      nextDex[u.speciesId] = { seen: true, caught: true };
+    }
+  }
+
+  const baseUpdated: GameState = {
+    ...state,
+    party: syncedParty,
+    pokedex: nextDex,
+    inventory: {
+      ...state.inventory,
+      gold: state.inventory.gold + battle.pendingDrops.gold,
+      seeds: nextSeeds,
+      solutions: nextSolutions,
+      inheritedSeeds: nextInheritedSeeds,
+    },
+    battle: null,
+  };
+
   if (battle.kind === 'rival_mirror' && battle.phase === 'victory') {
     return {
-      ...state,
-      battle: null,
+      ...baseUpdated,
       defeatedRival: true,
       questStage: state.questStage === 'rival_battle' ? 'discover_route_1' : state.questStage,
       dialogue: {
         lines: [
           {
             speaker: 'Rival Espejo',
-            role: 'Entrenador Desafiante',
-            text: '¡Increíble duelo! Me has vencido limpiamente. Ya puedes cruzar el Portón Norte hacia la Ruta 1 Norte.',
+            role: 'Ruler Desafiante',
+            text: '¡Impresionante dominio táctico! Has protegido a tu Ruler y superado mis líneas. Ya puedes cruzar hacia Ruta 1 Norte.',
           },
         ],
         currentIndex: 0,
         onFinishAction: 'none',
       },
+      toastMessage: `Botín obtenido: ${formatLootSummary(battle.pendingDrops)}`,
     };
   }
 
-  if (battle.phase === 'caught') {
+  if (battle.kind === 'wild' && battle.phase === 'victory') {
+    const lootText = formatLootSummary(battle.pendingDrops);
+    const completedNow = state.questStage === 'wild_encounter';
     return {
-      ...state,
-      battle: null,
-      bannerMessage:
-        state.questStage === 'completed'
-          ? {
-              title: '¡Vertical Slice Completado!',
-              subtitle: `${battle.enemy.nickname} capturado · Pokédex actualizada (${Object.values(state.pokedex).filter((d) => d.caught).length}/${CREATURE_SPECIES.length})`,
-            }
-          : null,
-      toastMessage: `¡${battle.enemy.nickname} añadido a tu equipo!`,
+      ...baseUpdated,
+      firstWildCaught: true,
+      questStage: completedNow ? 'completed' : state.questStage,
+      bannerMessage: completedNow
+        ? {
+            title: '¡Botín de Hierba Alta Conseguido!',
+            subtitle: `${lootText} · Vuelve a Pueblo Brisa para incubar en la Tienda`,
+          }
+        : null,
+      toastMessage: `Botín obtenido: ${lootText}`,
     };
   }
 
-  return {
-    ...state,
-    battle: null,
-  };
+  return baseUpdated;
 }
 
 export function transitionToMap(state: GameState, targetMapId: MapId): GameState {
@@ -1043,11 +852,11 @@ export function transitionToMap(state: GameState, targetMapId: MapId): GameState
       targetMapId === 'ruta_1_norte'
         ? {
             title: isNewDiscovery ? 'Nuevo Mapa Descubierto: Ruta 1 Norte' : 'Ruta 1 Norte',
-            subtitle: 'Sendero silvestre · Entra en la hierba alta para tu primer encuentro',
+            subtitle: 'Hierba alta activa · Pelea para obtener Semillas y Soluciones',
           }
         : {
             title: 'Pueblo Brisa',
-            subtitle: 'Aldea inicial y laboratorio de compañeros',
+            subtitle: 'Aldea inicial, Incubadora Alquímica y Fuente Curativa',
           },
   };
 }
@@ -1059,7 +868,7 @@ export function stepPlayerMovement(
   facingRad: number,
   distanceMoved: number
 ): GameState {
-  if (state.dialogue || state.battle || state.starterModalOpen) {
+  if (state.dialogue || state.battle || state.starterModalOpen || state.incubatorModalOpen) {
     return state;
   }
 
@@ -1075,7 +884,6 @@ export function stepPlayerMovement(
     totalSteps: state.totalSteps + distanceMoved,
   };
 
-  // Auto-trigger map portal when walking right onto the gate threshold
   for (const item of def.interactables) {
     if (item.kind === 'portal_north' && state.defeatedRival) {
       const dist = Math.hypot(nextX - item.worldX, nextY - item.worldY);
@@ -1091,8 +899,8 @@ export function stepPlayerMovement(
     }
   }
 
-  // Tall grass wild encounter check in Ruta 1 Norte
-  if (state.player.mapId === 'ruta_1_norte' && state.party.length > 0) {
+  // Tall grass tactical wild encounter in Ruta 1 Norte requires at least one alive monster
+  if (state.player.mapId === 'ruta_1_norte' && state.party.some((p) => p.currentHp > 0)) {
     const inGrass = isPointInTallGrass(def, nextX, nextY);
     if (inGrass) {
       const acc = nextState.grassStepAccumulator + distanceMoved;

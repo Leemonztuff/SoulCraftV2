@@ -32,7 +32,7 @@ export const StarterSelectionModal: React.FC<StarterSelectionModalProps> = ({
       aria-label="Selección de compañero inicial"
       className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/85 p-3 sm:p-6 pointer-events-auto"
     >
-      <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-4 sm:p-6 flex flex-col gap-4">
+      <div className="animate-pop-in w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-4 sm:p-6 flex flex-col gap-4">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-50">

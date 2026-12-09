@@ -4,10 +4,25 @@
  */
 
 import React, { useState } from 'react';
-import { Backpack, BookOpen, Brush, RotateCcw, Save, Users, X } from 'lucide-react';
-import { CREATURE_SPECIES, MOVES_DB, SPECIES_BY_ID } from '../game/pokedexData';
+import { Backpack, BookOpen, Brush, Flame, RefreshCw, RotateCcw, Save, Users, X } from 'lucide-react';
+import {
+  CREATURE_SPECIES,
+  MOVES_DB,
+  SEEDS_DB,
+  SEED_IDS,
+  SOLUTIONS_DB,
+  SOLUTION_IDS,
+  SPECIES_BY_ID,
+} from '../game/pokedexData';
 import { GameState } from '../game/types';
-import { CreatureArt, PokeballIcon, PotionIcon, TYPE_BADGE_STYLES } from './CreatureArt';
+import {
+  CreatureArt,
+  PokeballIcon,
+  PotionIcon,
+  SeedIcon,
+  SolutionIcon,
+  TYPE_BADGE_STYLES,
+} from './CreatureArt';
 
 export type MenuTab = 'party' | 'pokedex' | 'bag' | 'system';
 
@@ -17,6 +32,8 @@ interface GameMenuModalProps {
   gameState: GameState;
   onClose: () => void;
   onUsePotionOnParty: (partyIndex: number) => void;
+  onRebirthCreature: (partyIndex: number) => void;
+  onOpenIncubator: () => void;
   onOpenEditor: () => void;
   onSaveGame: () => void;
   onResetAdventure: () => void;
@@ -28,6 +45,8 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
   gameState,
   onClose,
   onUsePotionOnParty,
+  onRebirthCreature,
+  onOpenIncubator,
   onOpenEditor,
   onSaveGame,
   onResetAdventure,
@@ -60,16 +79,29 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800 bg-slate-950/60">
           <h2 className="font-display text-lg font-bold text-slate-50">
-            Menú de Aventura
+            Menú de Ruler
           </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Cerrar menú"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenIncubator();
+              }}
+              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-xs flex items-center gap-1.5 transition"
+            >
+              <Flame className="w-4 h-4" />
+              <span>Incubadora</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Cerrar menú"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Navigation Tabs */}
@@ -80,8 +112,8 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
         >
           {(
             [
-              { id: 'party' as MenuTab, label: 'Equipo', icon: Users },
-              { id: 'pokedex' as MenuTab, label: 'Pokédex', icon: BookOpen },
+              { id: 'party' as MenuTab, label: 'Escuadrón', icon: Users },
+              { id: 'pokedex' as MenuTab, label: 'Bestiario', icon: BookOpen },
               { id: 'bag' as MenuTab, label: 'Mochila', icon: Backpack },
               { id: 'system' as MenuTab, label: 'Opciones', icon: Brush },
             ] as const
@@ -114,13 +146,18 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
             <div className="space-y-3">
               {gameState.party.length === 0 ? (
                 <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-6 text-center text-sm text-slate-400">
-                  Aún no tienes compañeros en tu equipo. Habla con el Prof. Roble y visita la Mesa de Iniciales en Pueblo Brisa.
+                  Aún no tienes monstruos en tu escuadrón. Habla con el Prof. Roble o incuba una semilla en la Incubadora Alquímica.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {gameState.party.map((c, idx) => {
                     const sp = SPECIES_BY_ID[c.speciesId];
                     const hpPct = Math.round((c.currentHp / Math.max(1, c.maxHp)) * 100);
+                    const totalSeeds =
+                      Object.values(gameState.inventory.seeds).reduce((a, b) => a + b, 0) +
+                      gameState.inventory.inheritedSeeds.length;
+                    const canRebirth = !(gameState.party.length <= 1 && totalSeeds === 0);
+
                     return (
                       <div
                         key={c.uid}
@@ -133,12 +170,12 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
                               <span className="font-display font-bold text-base text-slate-50 truncate">
                                 {c.nickname}
                               </span>
-                              <span className="font-mono text-xs text-amber-400 tabular-nums">
-                                Nv.{c.level}
+                              <span className="font-mono text-xs text-amber-400 tabular-nums shrink-0">
+                                Nv.{c.level} · G{c.generation}
                               </span>
                             </div>
                             <div className="text-xs text-slate-400">
-                              {sp?.type} · ATQ {c.attack} · DEF {c.defense}
+                              {sp?.type} · {c.temperament} · ATQ {c.attack} · DEF {c.defense}
                             </div>
                             <div className="mt-2 h-2 w-full rounded-full bg-slate-800 overflow-hidden">
                               <div
@@ -146,25 +183,40 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
                                 style={{ width: `${hpPct}%` }}
                               />
                             </div>
-                            <div className="text-right text-[11px] font-mono text-slate-300 mt-0.5 tabular-nums">
-                              PS {c.currentHp}/{c.maxHp}
+                            <div className="flex items-center justify-between text-[11px] font-mono text-slate-300 mt-1 tabular-nums">
+                              <span className={c.lifespan <= 3 ? 'text-amber-300' : 'text-emerald-300'}>
+                                Ciclo {c.lifespan}/{c.maxLifespan}
+                              </span>
+                              <span>
+                                PS {c.currentHp}/{c.maxHp}
+                              </span>
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                          <div className="text-[11px] text-slate-400 truncate">
-                            {c.moves.map((m) => MOVES_DB[m.moveId]?.name).join(' · ')}
-                          </div>
+                        <div className="text-[11px] text-slate-400 truncate">
+                          {c.moves.map((m) => MOVES_DB[m.moveId]?.name).join(' · ')}
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800/80">
                           {gameState.inventory.potions > 0 && c.currentHp < c.maxHp && (
                             <button
                               type="button"
                               onClick={() => onUsePotionOnParty(idx)}
                               className="min-h-[36px] px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold shrink-0"
                             >
-                              Curar (Poción)
+                              Curar
                             </button>
                           )}
+                          <button
+                            type="button"
+                            disabled={!canRebirth}
+                            onClick={() => onRebirthCreature(idx)}
+                            className="min-h-[36px] px-3 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Renacer Semilla</span>
+                          </button>
                         </div>
                       </div>
                     );
@@ -178,19 +230,18 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 border-b border-slate-800 pb-2.5">
                 <span className="font-semibold text-slate-100">
-                  Pokédex Regional · Brisa &amp; Ruta 1
+                  Bestiario Regional · Brisa &amp; Ruta 1
                 </span>
                 <div className="flex items-center gap-3 font-mono tabular-nums">
                   <span>Vistos: {seenCount}/{CREATURE_SPECIES.length}</span>
                   <span aria-hidden="true">·</span>
                   <span className="text-emerald-400 font-bold">
-                    Capturados: {caughtCount}/{CREATURE_SPECIES.length}
+                    Registrados: {caughtCount}/{CREATURE_SPECIES.length}
                   </span>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Species List */}
                 <div className="space-y-2">
                   {CREATURE_SPECIES.map((sp) => {
                     const status = gameState.pokedex[sp.id] ?? { seen: false, caught: false };
@@ -216,7 +267,7 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="text-xs text-slate-400">
-                            {status.caught ? 'Capturado' : status.seen ? 'Visto' : 'Sin registrar'}
+                            {status.caught ? 'Registrado' : status.seen ? 'Visto' : 'Sin registrar'}
                           </span>
                           {status.caught && <PokeballIcon className="w-4 h-4" />}
                         </div>
@@ -225,7 +276,6 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
                   })}
                 </div>
 
-                {/* Selected Entry Detail */}
                 <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-4 flex flex-col gap-3">
                   <div className="flex items-center gap-3">
                     <div className="w-20 h-20 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center shrink-0">
@@ -265,9 +315,9 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
                         {selectedSpecies.description}
                       </p>
                       <div className="text-xs text-slate-400">
-                        Hábitat: <strong className="text-slate-200">{selectedSpecies.habitat}</strong>
+                        Origen: <strong className="text-slate-200">{selectedSpecies.habitat}</strong>
                       </div>
-                      <div className="grid grid-cols-4 gap-2 pt-2 border-t border-slate-800 font-mono text-xs tabular-nums">
+                      <div className="grid grid-cols-5 gap-2 pt-2 border-t border-slate-800 font-mono text-xs tabular-nums text-center">
                         <div>
                           <div className="text-slate-500">PS</div>
                           <div className="text-slate-100 font-bold">{selectedSpecies.baseHp}</div>
@@ -284,11 +334,15 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
                           <div className="text-slate-500">VEL</div>
                           <div className="text-slate-100 font-bold">{selectedSpecies.baseSpeed}</div>
                         </div>
+                        <div>
+                          <div className="text-slate-500">VIDA</div>
+                          <div className="text-amber-300 font-bold">{selectedSpecies.baseLifespan}</div>
+                        </div>
                       </div>
                     </>
                   ) : (
                     <p className="text-xs text-slate-400">
-                      Encuentra o captura esta especie en Pueblo Brisa o Ruta 1 Norte para desbloquear sus datos en la Pokédex.
+                      Pelea en Ruta 1 Norte o incuba semillas en la Tienda para desbloquear esta especie.
                     </p>
                   )}
                 </div>
@@ -297,35 +351,114 @@ export const GameMenuModal: React.FC<GameMenuModalProps> = ({
           )}
 
           {tab === 'bag' && (
-            <div className="space-y-3">
-              <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <PokeballIcon className="w-9 h-9 shrink-0" />
-                  <div>
-                    <div className="font-display font-bold text-sm text-slate-50">Pokébola</div>
-                    <div className="text-xs text-slate-400">
-                      Dispositivo para capturar Pokémon salvajes en Ruta 1 Norte.
+            <div className="space-y-4">
+              {/* Currency & Potions */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <PotionIcon className="w-8 h-8 shrink-0" />
+                    <div>
+                      <div className="font-display font-bold text-sm text-slate-50">Poción</div>
+                      <div className="text-xs text-slate-400">Restaura +18 PS en combate o equipo</div>
                     </div>
                   </div>
+                  <span className="font-mono text-base font-bold text-sky-400 tabular-nums">
+                    ×{gameState.inventory.potions}
+                  </span>
                 </div>
-                <span className="font-mono text-base font-bold text-amber-400 tabular-nums">
-                  ×{gameState.inventory.pokeballs}
-                </span>
+
+                <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-display font-bold text-sm text-slate-50">Oro del Gremio</div>
+                    <div className="text-xs text-slate-400">Recompensa por duelos y hierba alta</div>
+                  </div>
+                  <span className="font-mono text-base font-bold text-amber-400 tabular-nums">
+                    {gameState.inventory.gold} G
+                  </span>
+                </div>
               </div>
 
-              <div className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <PotionIcon className="w-9 h-9 shrink-0" />
-                  <div>
-                    <div className="font-display font-bold text-sm text-slate-50">Poción</div>
-                    <div className="text-xs text-slate-400">
-                      Restaura +15 PS en combate o desde la pestaña Equipo.
-                    </div>
+              {/* Inherited Reborn Seeds */}
+              {gameState.inventory.inheritedSeeds.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-emerald-300">
+                    Semillas Renacidas ({gameState.inventory.inheritedSeeds.length})
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {gameState.inventory.inheritedSeeds.map((inh) => (
+                      <div
+                        key={inh.id}
+                        className="rounded-xl bg-emerald-950/40 border border-emerald-500/40 p-3 flex items-center gap-2.5"
+                      >
+                        <SeedIcon color="#10b981" className="w-7 h-7 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="font-display font-bold text-xs text-emerald-200 truncate">
+                            {inh.name}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-300 tabular-nums">
+                            +{inh.bonusHp} PS · +{inh.bonusAttack} ATQ · Gen {inh.generation + 1}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
-                <span className="font-mono text-base font-bold text-sky-400 tabular-nums">
-                  ×{gameState.inventory.potions}
-                </span>
+              )}
+
+              {/* Standard Seeds */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-300">Semillas Alquímicas</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {SEED_IDS.map((seedId) => {
+                    const def = SEEDS_DB[seedId];
+                    const count = gameState.inventory.seeds[seedId] ?? 0;
+                    return (
+                      <div
+                        key={seedId}
+                        className="rounded-xl bg-slate-950/75 border border-slate-800 p-3 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <SeedIcon color={def.color} className="w-7 h-7 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="font-bold text-xs text-slate-100 truncate">{def.name}</div>
+                            <div className="text-[11px] text-slate-400 truncate">Afinidad {def.affinity}</div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-sm font-bold text-amber-400 tabular-nums">
+                          ×{count}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Solutions */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-300">Soluciones Alquímicas</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {SOLUTION_IDS.map((solId) => {
+                    const def = SOLUTIONS_DB[solId];
+                    const count = gameState.inventory.solutions[solId] ?? 0;
+                    return (
+                      <div
+                        key={solId}
+                        className="rounded-xl bg-slate-950/75 border border-slate-800 p-3 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <SolutionIcon color={def.color} className="w-7 h-7 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="font-bold text-xs text-slate-100 truncate">{def.name}</div>
+                            <div className="text-[11px] text-slate-400 truncate">{def.effectLabel}</div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-sm font-bold text-emerald-400 tabular-nums">
+                          ×{count}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           )}

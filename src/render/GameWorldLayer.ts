@@ -252,6 +252,34 @@ function buildSupplyChestMesh(): THREE.Group {
   return g;
 }
 
+function buildIncubatorMesh(): THREE.Group {
+  const g = new THREE.Group();
+  const stoneMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.72 });
+  const brassMat = new THREE.MeshStandardMaterial({
+    color: '#d97706',
+    roughness: 0.35,
+    metalness: 0.7,
+  });
+  const crystalMat = new THREE.MeshStandardMaterial({
+    color: '#34d399',
+    emissive: '#10b981',
+    emissiveIntensity: 0.5,
+    roughness: 0.2,
+    metalness: 0.15,
+    transparent: true,
+    opacity: 0.88,
+  });
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(36, 44, 24, 12), stoneMat);
+  plinth.rotation.x = Math.PI / 2;
+  plinth.position.set(0, 0, 12);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(28, 4.5, 10, 20), brassMat);
+  ring.position.set(0, 0, 42);
+  const capsule = new THREE.Mesh(new THREE.OctahedronGeometry(20, 1), crystalMat);
+  capsule.position.set(0, 0, 56);
+  g.add(plinth, ring, capsule);
+  return g;
+}
+
 function buildPortalRingMesh(colorHex: string): THREE.Group {
   const g = new THREE.Group();
   const ringMat = new THREE.MeshStandardMaterial({
@@ -381,6 +409,8 @@ export class GameWorldLayer {
         meshGroup = buildStarterTableMesh();
       } else if (item.kind === 'supply_chest') {
         meshGroup = buildSupplyChestMesh();
+      } else if (item.kind === 'incubator') {
+        meshGroup = buildIncubatorMesh();
       } else if (item.kind === 'portal_north') {
         meshGroup = buildPortalRingMesh('#10b981');
       } else if (item.kind === 'portal_south') {

@@ -54,6 +54,82 @@ export const TitleEmblem: React.FC<{ className?: string }> = ({ className = 'w-1
   </svg>
 );
 
+export const SeedIcon: React.FC<{ color?: string; className?: string }> = ({
+  color = '#f59e0b',
+  className = 'w-6 h-6',
+}) => (
+  <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
+    <path
+      d="M16 3 C22 8 26 15 24 22 C22.5 27 19 29 16 29 C13 29 9.5 27 8 22 C6 15 10 8 16 3 Z"
+      fill={color}
+      stroke="#0f172a"
+      strokeWidth="2.2"
+    />
+    <path d="M16 8 C13 13 13 21 16 25" fill="none" stroke="rgba(255,255,255,0.55)" strokeWidth="2" strokeLinecap="round" />
+    <circle cx="16" cy="18" r="2.5" fill="#fef9c3" />
+  </svg>
+);
+
+export const SolutionIcon: React.FC<{ color?: string; className?: string }> = ({
+  color = '#10b981',
+  className = 'w-6 h-6',
+}) => (
+  <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
+    <rect x="12" y="3" width="8" height="4" rx="1" fill="#cbd5e1" stroke="#0f172a" strokeWidth="1.8" />
+    <path
+      d="M13 7 H19 L25 23 C26 26 24 29 20.5 29 H11.5 C8 29 6 26 7 23 Z"
+      fill="#1e293b"
+      stroke="#0f172a"
+      strokeWidth="2"
+    />
+    <path d="M9 19 H23 L24 23 C24.5 25.5 23 27 20.5 27 H11.5 C9 27 7.5 25.5 8 23 Z" fill={color} />
+    <circle cx="14" cy="23" r="1.5" fill="#ffffff" opacity="0.7" />
+    <circle cx="19" cy="21" r="1.2" fill="#ffffff" opacity="0.7" />
+  </svg>
+);
+
+export const OrbIcon: React.FC<{ team?: 'player' | 'enemy'; className?: string }> = ({
+  team = 'player',
+  className = 'w-7 h-7',
+}) => (
+  <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
+    <circle
+      cx="16"
+      cy="16"
+      r="12"
+      fill={team === 'player' ? '#0ea5e9' : '#e11d48'}
+      stroke="#f8fafc"
+      strokeWidth="2"
+    />
+    <circle cx="16" cy="16" r="7" fill={team === 'player' ? '#bae6fd' : '#fecdd3'} opacity="0.75" />
+    <path d="M16 6 L19 16 L16 26 L13 16 Z" fill="#ffffff" opacity="0.85" />
+  </svg>
+);
+
+export const RulerIcon: React.FC<{ team?: 'player' | 'enemy'; className?: string }> = ({
+  team = 'player',
+  className = 'w-7 h-7',
+}) => (
+  <svg viewBox="0 0 32 32" className={className} aria-hidden="true">
+    <circle
+      cx="16"
+      cy="16"
+      r="13"
+      fill={team === 'player' ? '#b45309' : '#6d28d9'}
+      stroke="#fef3c7"
+      strokeWidth="2"
+    />
+    <polygon
+      points="9,20 11,11 16,15 21,11 23,20"
+      fill={team === 'player' ? '#facc15' : '#f43f5e'}
+      stroke="#0f172a"
+      strokeWidth="1.5"
+      strokeLinejoin="round"
+    />
+    <rect x="9" y="20" width="14" height="3.5" rx="1" fill="#f8fafc" stroke="#0f172a" strokeWidth="1.2" />
+  </svg>
+);
+
 export const CreatureArt: React.FC<{
   speciesId: string;
   className?: string;

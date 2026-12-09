@@ -292,6 +292,15 @@ export function createPuebloBrisaDefinition(): WorldMapDefinition {
       interactRadius: 175,
     },
     {
+      id: 'obj_incubator',
+      kind: 'incubator',
+      label: 'Incubadora Alquímica (Tienda)',
+      mapId: 'pueblo_brisa',
+      worldX: 390,
+      worldY: 160,
+      interactRadius: 180,
+    },
+    {
       id: 'obj_portal_north',
       kind: 'portal_north',
       label: 'Salida a Ruta 1 Norte',

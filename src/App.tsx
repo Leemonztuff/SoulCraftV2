@@ -26,43 +26,64 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { BattleOverlay } from './components/BattleOverlay';
-import { PokeballIcon, PotionIcon, TitleEmblem } from './components/CreatureArt';
+import { PotionIcon, SeedIcon, SolutionIcon, TitleEmblem } from './components/CreatureArt';
 import { DialogueBox } from './components/DialogueBox';
 import { GameMenuModal, MenuTab } from './components/GameMenuModal';
+import { IncubatorModal } from './components/IncubatorModal';
 import { MobileControls } from './components/MobileControls';
 import { StarterSelectionModal } from './components/StarterSelectionModal';
+import { TacticalBattleOverlay } from './components/TacticalBattleOverlay';
 import { EditorPalette } from './editor/EditorPalette';
 import { ModelSlotsModal } from './editor/ModelSlotsModal';
 import { RiggingStudioModal } from './editor/RiggingStudioModal';
 import { TerrainHistoryManager } from './editor/history';
 import { EditorBrushSettings, EditorToolCategory, PlacedObjectSummary } from './editor/types';
+import { incubateSeed, rebirthCreatureInParty } from './game/alchemy';
 import {
   NearbyInteractionTarget,
   advanceDialogue,
   chooseStarter,
   createInitialGameState,
-  executeBattleMove,
   findNearestInteractable,
   finishBattle,
   fleeWildBattle,
   getQuestObjectiveText,
   interactWithTarget,
-  resolvePokeballCapture,
   stepPlayerMovement,
-  throwPokeballInBattle,
-  usePotionInBattle,
   usePotionOutOfBattle,
 } from './game/engine';
+import {
+  attackWithTacticalUnit,
+  endPlayerTacticalTurn,
+  getReachableTiles,
+  getValidAttackTargets,
+  getValidSummonTiles,
+  manhattan,
+  moveTacticalUnit,
+  rotateTacticalUnit,
+  runEnemyTacticalTurn,
+  selectTacticalUnit,
+  setTacticalActionMode,
+  summonOrbOnTile,
+  triggerUltimateMagic,
+  usePotionTactical,
+} from './game/tacticalBattle';
 import {
   GAME_MAP_IDS,
   WORLD_MAPS,
   cloneTerrainMap,
   syncGameMapFromEditor,
 } from './game/maps';
-import { CREATURE_SPECIES } from './game/pokedexData';
+import {
+  CREATURE_SPECIES,
+  MOVES_DB,
+  SPECIES_BY_ID,
+  createEmptySeedsRecord,
+  createEmptySolutionsRecord,
+} from './game/pokedexData';
 import { AppScreenMode, GameState, MapId } from './game/types';
 import { ModelRegistrySnapshot } from './models/types';
+import { ProjectedBattleUnit } from './render/BattleArenaLayer';
 import {
   HoverVertexInfo,
   TerrainSceneController,
@@ -271,11 +292,31 @@ function loadSavedGameState(): GameState {
       if (raw) {
         const parsed = JSON.parse(raw) as GameState;
         if (parsed && parsed.player && parsed.pokedex && parsed.inventory) {
+          const migratedParty = (parsed.party ?? []).map((c) => {
+            const sp = SPECIES_BY_ID[c.speciesId];
+            const baseLife = sp?.baseLifespan ?? 12;
+            return {
+              ...c,
+              lifespan: c.lifespan ?? baseLife,
+              maxLifespan: c.maxLifespan ?? baseLife,
+              temperament: c.temperament ?? 'Leal',
+              generation: c.generation ?? 1,
+            };
+          });
           return {
             ...parsed,
+            party: migratedParty,
+            inventory: {
+              ...parsed.inventory,
+              gold: parsed.inventory.gold ?? 100,
+              seeds: { ...createEmptySeedsRecord(), ...(parsed.inventory.seeds ?? {}) },
+              solutions: { ...createEmptySolutionsRecord(), ...(parsed.inventory.solutions ?? {}) },
+              inheritedSeeds: parsed.inventory.inheritedSeeds ?? [],
+            },
             dialogue: null,
             battle: null,
             starterModalOpen: false,
+            incubatorModalOpen: false,
             bannerMessage: null,
             toastMessage: null,
           };
@@ -313,6 +354,29 @@ export default function App() {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuInitialTab, setMenuInitialTab] = useState<MenuTab>('party');
+  const [battleProjectedMarkers, setBattleProjectedMarkers] = useState<ProjectedBattleUnit[]>([]);
+  const lastBattleMarkersSigRef = useRef('');
+  const [hoveredBattleCell, setHoveredBattleCell] = useState<{ gx: number; gy: number } | null>(
+    null
+  );
+  const [transitionFlash, setTransitionFlash] = useState<{
+    id: number;
+    kind: 'battle' | 'warp';
+  } | null>(null);
+  const transitionTimerRef = useRef<number | null>(null);
+  const transitionSeqRef = useRef(0);
+
+  const triggerScreenTransition = useCallback((kind: 'battle' | 'warp') => {
+    if (transitionTimerRef.current !== null) {
+      window.clearTimeout(transitionTimerRef.current);
+    }
+    const id = ++transitionSeqRef.current;
+    setTransitionFlash({ id, kind });
+    transitionTimerRef.current = window.setTimeout(() => {
+      setTransitionFlash((cur) => (cur?.id === id ? null : cur));
+      transitionTimerRef.current = null;
+    }, 370);
+  }, []);
 
   // Editor state — defaults to active RPG game map rather than generic RTS demo
   const [mapSize, setMapSize] = useState<32 | 64 | 128>(32);
@@ -402,13 +466,22 @@ export default function App() {
   }, [appMode]);
 
   const commitGameState = useCallback((next: GameState) => {
-    const prevMapId = gameStateRef.current.player.mapId;
+    const prev = gameStateRef.current;
+    const prevMapId = prev.player.mapId;
+    const prevInBattle = Boolean(prev.battle);
+    const nextInBattle = Boolean(next.battle);
     gameStateRef.current = next;
     setGameState(next);
     const nearest = findNearestInteractable(next);
     nearbyTargetIdRef.current = nearest?.id ?? null;
     setNearbyTarget(nearest);
     controllerRef.current?.setGameStateSnapshot(next);
+
+    if (prevInBattle !== nextInBattle && appModeRef.current === 'playing') {
+      triggerScreenTransition('battle');
+    } else if (prevMapId !== next.player.mapId && appModeRef.current !== 'editor') {
+      triggerScreenTransition('warp');
+    }
 
     if (prevMapId !== next.player.mapId && appModeRef.current !== 'editor') {
       controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
@@ -419,7 +492,7 @@ export default function App() {
         frameCamera: false,
       });
     }
-  }, [textureTable]);
+  }, [textureTable, triggerScreenTransition]);
 
   // Persist save automatically on milestone changes
   useEffect(() => {
@@ -428,16 +501,25 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [gameState.questStage, gameState.party.length, gameState.inventory.pokeballs, gameState.inventory.potions, gameState.defeatedRival, gameState.firstWildCaught, gameState.discoveredMaps.length]);
+  }, [
+    gameState.questStage,
+    gameState.party.length,
+    gameState.inventory.gold,
+    gameState.inventory.potions,
+    gameState.inventory.inheritedSeeds.length,
+    gameState.defeatedRival,
+    gameState.firstWildCaught,
+    gameState.discoveredMaps.length,
+  ]);
 
-  // Auto-resolve Pokéball capture animation after short suspense
+  // Auto-resolve enemy tactical turn after a brief visual beat
   useEffect(() => {
-    if (gameState.battle?.phase !== 'animating_capture') return;
+    if (gameState.battle?.phase !== 'enemy_turn') return;
     const timer = window.setTimeout(() => {
-      commitGameState(resolvePokeballCapture(gameStateRef.current));
-    }, 1050);
+      commitGameState(runEnemyTacticalTurn(gameStateRef.current));
+    }, 480);
     return () => window.clearTimeout(timer);
-  }, [gameState.battle?.phase, commitGameState]);
+  }, [gameState.battle?.phase, gameState.battle?.turnCount, commitGameState]);
 
   // Auto-clear transient toast after 4.5s
   useEffect(() => {
@@ -461,7 +543,14 @@ export default function App() {
   const handleGameObjectClicked = useCallback(
     (interactId: string) => {
       const current = gameStateRef.current;
-      if (current.dialogue || current.battle || current.starterModalOpen) return;
+      if (
+        current.dialogue ||
+        current.battle ||
+        current.starterModalOpen ||
+        current.incubatorModalOpen
+      ) {
+        return;
+      }
       const def = WORLD_MAPS[current.player.mapId];
       const npc = def.npcs.find((n) => n.id === interactId);
       const item = def.interactables.find((i) => i.id === interactId);
@@ -475,6 +564,95 @@ export default function App() {
           ...current,
           toastMessage: `Acércate un poco más a ${npc?.name ?? item?.label} para interactuar.`,
         });
+      }
+    },
+    [commitGameState]
+  );
+
+  const handleBattleTileAction = useCallback(
+    (gx: number, gy: number) => {
+      const cur = gameStateRef.current;
+      const battle = cur.battle;
+      if (!battle || battle.phase !== 'command') return;
+
+      const selectedUnit =
+        battle.units.find((u) => u.unitId === battle.selectedUnitId && u.hp > 0) ??
+        battle.units.find((u) => u.team === 'player' && u.hp > 0) ??
+        null;
+
+      if (battle.actionMode === 'move' && selectedUnit && selectedUnit.team === 'player') {
+        const reachable = getReachableTiles(battle, selectedUnit);
+        if (reachable.has(`${gx},${gy}`)) {
+          commitGameState(moveTacticalUnit(cur, gx, gy));
+          return;
+        }
+      }
+
+      if (battle.actionMode === 'attack' && selectedUnit && selectedUnit.team === 'player') {
+        const moveSlot = selectedUnit.moves[battle.selectedMoveIndex] ?? selectedUnit.moves[0];
+        const moveDef = moveSlot ? MOVES_DB[moveSlot.moveId] : null;
+        if (moveDef) {
+          const validTargets = getValidAttackTargets(battle, selectedUnit, moveDef.range);
+          if (validTargets.some((t) => t.x === gx && t.y === gy)) {
+            commitGameState(attackWithTacticalUnit(cur, gx, gy));
+            return;
+          }
+          const enemyAtTile = battle.units.find(
+            (u) => u.team === 'enemy' && u.hp > 0 && u.x === gx && u.y === gy
+          );
+          if (enemyAtTile && !selectedUnit.isRuler && enemyAtTile.isRuler) {
+            commitGameState({
+              ...cur,
+              toastMessage: 'Los monstruos no pueden atacar a un Ruler.',
+            });
+            return;
+          }
+          const enemyOrbAtTile = battle.orbs.find(
+            (o) => o.team === 'enemy' && o.hp > 0 && o.x === gx && o.y === gy
+          );
+          if (enemyOrbAtTile && selectedUnit.isRuler) {
+            commitGameState({
+              ...cur,
+              toastMessage: 'El Ruler solo puede atacar a otro Ruler y monstruos.',
+            });
+            return;
+          }
+        }
+      }
+
+      if (battle.actionMode === 'summon' && selectedUnit && selectedUnit.isRuler) {
+        const validSummons = getValidSummonTiles(battle, selectedUnit);
+        if (validSummons.some((t) => t.x === gx && t.y === gy)) {
+          commitGameState(summonOrbOnTile(cur, gx, gy));
+          return;
+        }
+      }
+
+      if (battle.actionMode === 'potion') {
+        const playerRuler = battle.units.find(
+          (u) => u.team === 'player' && u.isRuler && u.hp > 0
+        );
+        const unitAtTile = battle.units.find(
+          (u) =>
+            u.team === 'player' &&
+            u.hp > 0 &&
+            u.hp < u.maxHp &&
+            u.x === gx &&
+            u.y === gy
+        );
+        if (
+          playerRuler &&
+          unitAtTile &&
+          manhattan(playerRuler.x, playerRuler.y, unitAtTile.x, unitAtTile.y) <= 2
+        ) {
+          commitGameState(usePotionTactical(cur, unitAtTile.unitId));
+          return;
+        }
+      }
+
+      const unitAtTile = battle.units.find((u) => u.hp > 0 && u.x === gx && u.y === gy);
+      if (unitAtTile) {
+        commitGameState(selectTacticalUnit(cur, unitAtTile.unitId));
       }
     },
     [commitGameState]
@@ -524,6 +702,12 @@ export default function App() {
           setNearbyTarget(nextNearest);
           setGameState(next);
 
+          if (Boolean(next.battle) !== Boolean(prev.battle)) {
+            triggerScreenTransition('battle');
+          } else if (next.player.mapId !== prev.player.mapId) {
+            triggerScreenTransition('warp');
+          }
+
           if (next.player.mapId !== prev.player.mapId) {
             controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
               showGrid: false,
@@ -536,6 +720,24 @@ export default function App() {
         }
       },
       onGameObjectClicked: (interactId) => handleGameObjectClicked(interactId),
+      onBattleTileClicked: (gx, gy) => handleBattleTileAction(gx, gy),
+      onBattleTileHover: (cell) => {
+        setHoveredBattleCell((prev) =>
+          prev?.gx === cell?.gx && prev?.gy === cell?.gy ? prev : cell
+        );
+      },
+      onBattleProjectedMarkers: (markers) => {
+        const sig = markers
+          .map(
+            (m) =>
+              `${m.id}:${Math.round(m.xPx)}:${Math.round(m.yPx)}:${m.flankZone ?? ''}:${m.isAttackTarget ? 1 : 0}:${m.hpDelta?.seq ?? 0}`
+          )
+          .join('|');
+        if (sig !== lastBattleMarkersSigRef.current) {
+          lastBattleMarkersSigRef.current = sig;
+          setBattleProjectedMarkers(markers);
+        }
+      },
       onStats: (nextStats) => setStats(nextStats),
       onHoverVertex: (info) => setHoverInfo(info),
       onCustomModelsChanged: (names: string[]) => setCustomModelNames(names),
@@ -553,6 +755,9 @@ export default function App() {
     controllerRef.current = controller;
 
     return () => {
+      if (transitionTimerRef.current !== null) {
+        window.clearTimeout(transitionTimerRef.current);
+      }
       controller.dispose();
       controllerRef.current = null;
     };
@@ -766,6 +971,8 @@ export default function App() {
           e.preventDefault();
           if (menuOpen) {
             setMenuOpen(false);
+          } else if (gameStateRef.current.incubatorModalOpen) {
+            commitGameState({ ...gameStateRef.current, incubatorModalOpen: false });
           } else if (gameStateRef.current.starterModalOpen) {
             commitGameState({ ...gameStateRef.current, starterModalOpen: false });
           } else {
@@ -773,17 +980,31 @@ export default function App() {
           }
           return;
         }
-        if (e.code === 'KeyM' && !gameStateRef.current.battle && !gameStateRef.current.starterModalOpen) {
+        if (
+          e.code === 'KeyM' &&
+          !gameStateRef.current.battle &&
+          !gameStateRef.current.starterModalOpen &&
+          !gameStateRef.current.incubatorModalOpen
+        ) {
           e.preventDefault();
           setMenuInitialTab('party');
           setMenuOpen((prev) => !prev);
           return;
         }
         if (
+          gameStateRef.current.battle &&
+          (e.code === 'KeyQ' || e.code === 'KeyE')
+        ) {
+          e.preventDefault();
+          controllerRef.current?.orbitBattleCamera(e.code === 'KeyQ' ? -25 : 25);
+          return;
+        }
+        if (
           (e.code === 'Space' || e.code === 'Enter' || e.code === 'KeyE') &&
           !menuOpen &&
           !gameStateRef.current.battle &&
-          !gameStateRef.current.starterModalOpen
+          !gameStateRef.current.starterModalOpen &&
+          !gameStateRef.current.incubatorModalOpen
         ) {
           e.preventDefault();
           handleInteract();
@@ -988,7 +1209,7 @@ export default function App() {
           data-testid="title-screen"
           className="fixed inset-0 z-30 flex flex-col justify-between p-5 sm:p-10 pointer-events-none"
         >
-          <div className="max-w-lg rounded-2xl bg-slate-950/90 border border-slate-700/80 shadow-2xl p-5 sm:p-7 pointer-events-auto">
+          <div className="animate-pop-in max-w-lg rounded-2xl bg-slate-950/90 border border-slate-700/80 shadow-2xl p-5 sm:p-7 pointer-events-auto">
             <div className="flex items-center gap-4">
               <TitleEmblem className="w-14 h-14 sm:w-16 sm:h-16 shrink-0" />
               <div>
@@ -1035,70 +1256,81 @@ export default function App() {
       {/* ==================== PLAYING HUD ==================== */}
       {appMode === 'playing' && (
         <div className="fixed inset-0 z-20 pointer-events-none">
-          {/* Compact Top Bar (<= 15% mobile height) */}
-          <div className="flex items-start justify-between gap-2 p-2.5 sm:p-4">
-            {/* Top-Left: Zone + Guided Quest Objective */}
-            <div
-              data-testid="quest-hud"
-              className="max-w-[68%] sm:max-w-md rounded-xl bg-slate-950/90 border border-slate-800 px-3 py-2 shadow-lg pointer-events-auto"
-            >
-              <div className="flex items-center gap-2 text-[11px] text-amber-400 font-semibold">
-                <Compass className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{currentMapDef.name}</span>
-                <span aria-hidden="true" className="text-slate-600">·</span>
-                <span className="text-slate-300 font-mono tabular-nums shrink-0">
-                  Dex {caughtCount}/{CREATURE_SPECIES.length}
-                </span>
+          {/* Compact Top Bar (hidden during 3D Tactical Battle) */}
+          {!gameState.battle && (
+            <div className="flex items-start justify-between gap-2 p-2.5 sm:p-4">
+              {/* Top-Left: Zone + Guided Quest Objective */}
+              <div
+                data-testid="quest-hud"
+                className="max-w-[68%] sm:max-w-md rounded-xl bg-slate-950/90 border border-slate-800 px-3 py-2 shadow-lg pointer-events-auto"
+              >
+                <div className="flex items-center gap-2 text-[11px] text-amber-400 font-semibold">
+                  <Compass className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{currentMapDef.name}</span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="text-slate-300 font-mono tabular-nums shrink-0">
+                    Dex {caughtCount}/{CREATURE_SPECIES.length}
+                  </span>
+                </div>
+                <div className="font-display font-bold text-xs sm:text-sm text-slate-50 truncate mt-0.5">
+                  {questObjective.title}
+                </div>
+                <div className="hidden sm:block text-[11px] text-slate-400 truncate">
+                  {questObjective.hint}
+                </div>
               </div>
-              <div className="font-display font-bold text-xs sm:text-sm text-slate-50 truncate mt-0.5">
-                {questObjective.title}
-              </div>
-              <div className="hidden sm:block text-[11px] text-slate-400 truncate">
-                {questObjective.hint}
+
+              {/* Top-Right: Compact Inventory & Utility Buttons */}
+              <div className="flex items-center gap-1.5 pointer-events-auto">
+                <div className="hidden md:flex items-center gap-3 px-3 py-2 rounded-xl bg-slate-950/90 border border-slate-800 text-xs font-mono tabular-nums">
+                  <span className="inline-flex items-center gap-1.5" title="Semillas">
+                    <SeedIcon className="w-4 h-4" />
+                    <span>
+                      {Object.values(gameState.inventory.seeds).reduce((a, b) => a + b, 0) +
+                        gameState.inventory.inheritedSeeds.length}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5" title="Soluciones">
+                    <SolutionIcon className="w-4 h-4" />
+                    <span>
+                      {Object.values(gameState.inventory.solutions).reduce((a, b) => a + b, 0)}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5" title="Pociones">
+                    <PotionIcon className="w-4 h-4" />
+                    <span>{gameState.inventory.potions}</span>
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => switchAppMode('editor')}
+                  aria-label="Abrir Editor de Mapas"
+                  title="Editor de Mapas"
+                  className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center justify-center gap-1.5 text-xs font-semibold transition"
+                >
+                  <Brush className="w-4 h-4 text-amber-400" />
+                  <span className="hidden sm:inline">Editor</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => switchAppMode('paused')}
+                  aria-label="Pausar juego"
+                  title="Pausar (Esc)"
+                  className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center justify-center transition"
+                >
+                  <Pause className="w-4 h-4" />
+                </button>
               </div>
             </div>
-
-            {/* Top-Right: Compact Inventory & Utility Buttons */}
-            <div className="flex items-center gap-1.5 pointer-events-auto">
-              <div className="hidden md:flex items-center gap-3 px-3 py-2 rounded-xl bg-slate-950/90 border border-slate-800 text-xs font-mono tabular-nums">
-                <span className="inline-flex items-center gap-1.5" title="Pokébolas">
-                  <PokeballIcon className="w-4 h-4" />
-                  <span>{gameState.inventory.pokeballs}</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5" title="Pociones">
-                  <PotionIcon className="w-4 h-4" />
-                  <span>{gameState.inventory.potions}</span>
-                </span>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => switchAppMode('editor')}
-                aria-label="Abrir Editor de Mapas"
-                title="Editor de Mapas"
-                className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center justify-center gap-1.5 text-xs font-semibold transition"
-              >
-                <Brush className="w-4 h-4 text-amber-400" />
-                <span className="hidden sm:inline">Editor</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => switchAppMode('paused')}
-                aria-label="Pausar juego"
-                title="Pausar (Esc)"
-                className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center justify-center transition"
-              >
-                <Pause className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
+          )}
 
           {/* Discovery / Milestone Banner */}
           {gameState.bannerMessage && !gameState.battle && (
             <div
               data-testid="discovery-banner"
-              className="mx-auto mt-1 max-w-md px-3 pointer-events-auto"
+              className="animate-fade-in-up mx-auto mt-1 max-w-md px-3 pointer-events-auto"
             >
               <div className="rounded-xl bg-slate-950/95 border-2 border-emerald-500/80 px-4 py-2.5 shadow-2xl flex items-center justify-between gap-3">
                 <div>
@@ -1126,7 +1358,7 @@ export default function App() {
             <div
               role="status"
               data-testid="game-toast"
-              className="mx-auto mt-2 max-w-sm px-3 pointer-events-none"
+              className="animate-fade-in-up mx-auto mt-2 max-w-sm px-3 pointer-events-none"
             >
               <div className="rounded-xl bg-amber-500 text-slate-950 font-semibold text-xs px-3.5 py-2 shadow-xl text-center">
                 {gameState.toastMessage}
@@ -1134,26 +1366,29 @@ export default function App() {
             </div>
           )}
 
-          {/* Mobile-First Thumb Controls */}
-          <MobileControls
-            nearbyTarget={nearbyTarget}
-            onJoystickMove={(vx, vy) => controllerRef.current?.setVirtualJoystick(vx, vy)}
-            onInteract={handleInteract}
-            onOpenMenu={() => {
-              setMenuInitialTab('party');
-              setMenuOpen(true);
-            }}
-            onOpenPokedex={() => {
-              setMenuInitialTab('pokedex');
-              setMenuOpen(true);
-            }}
-            disabled={Boolean(
-              gameState.dialogue ||
-                gameState.battle ||
-                gameState.starterModalOpen ||
-                menuOpen
-            )}
-          />
+          {/* Mobile-First Thumb Controls (hidden during 3D battle) */}
+          {!gameState.battle && (
+            <MobileControls
+              nearbyTarget={nearbyTarget}
+              onJoystickMove={(vx, vy) => controllerRef.current?.setVirtualJoystick(vx, vy)}
+              onInteract={handleInteract}
+              onOpenMenu={() => {
+                setMenuInitialTab('party');
+                setMenuOpen(true);
+              }}
+              onOpenPokedex={() => {
+                setMenuInitialTab('pokedex');
+                setMenuOpen(true);
+              }}
+              disabled={Boolean(
+                gameState.dialogue ||
+                  gameState.battle ||
+                  gameState.starterModalOpen ||
+                  gameState.incubatorModalOpen ||
+                  menuOpen
+              )}
+            />
+          )}
 
           {/* NPC Dialogue Box */}
           {gameState.dialogue && (
@@ -1172,23 +1407,63 @@ export default function App() {
             }
           />
 
-          {/* 1v1 Battle Arena */}
+          {/* Alchemical Incubator & Rebirth Modal */}
+          <IncubatorModal
+            open={gameState.incubatorModalOpen}
+            gameState={gameState}
+            onClose={() =>
+              commitGameState({ ...gameStateRef.current, incubatorModalOpen: false })
+            }
+            onIncubate={(params) => {
+              const res = incubateSeed(gameStateRef.current, params);
+              if (res.error) {
+                commitGameState({ ...gameStateRef.current, toastMessage: res.error });
+              } else {
+                commitGameState(res.nextState);
+              }
+            }}
+            onRebirthCreature={(partyIdx) => {
+              const res = rebirthCreatureInParty(gameStateRef.current, partyIdx);
+              if (res.error) {
+                commitGameState({ ...gameStateRef.current, toastMessage: res.error });
+              } else {
+                commitGameState(res.nextState);
+              }
+            }}
+          />
+
+          {/* 3D Tactical Grid Battle HUD */}
           {gameState.battle && (
-            <BattleOverlay
+            <TacticalBattleOverlay
               battle={gameState.battle}
               party={gameState.party}
               inventory={gameState.inventory}
-              onUseMove={(moveIdx) =>
-                commitGameState(executeBattleMove(gameStateRef.current, moveIdx))
+              projectedMarkers={battleProjectedMarkers}
+              hoveredCell={hoveredBattleCell}
+              onOrbitCamera={(deg) => controllerRef.current?.orbitBattleCamera(deg)}
+              onResetCamera={() => controllerRef.current?.resetBattleCamera()}
+              onSelectUnit={(unitId) =>
+                commitGameState(selectTacticalUnit(gameStateRef.current, unitId))
               }
-              onUsePotion={() => commitGameState(usePotionInBattle(gameStateRef.current))}
-              onThrowPokeball={() => commitGameState(throwPokeballInBattle(gameStateRef.current))}
+              onSetActionMode={(mode, opts) =>
+                commitGameState(setTacticalActionMode(gameStateRef.current, mode, opts))
+              }
+              onTileAction={(x, y) => handleBattleTileAction(x, y)}
+              onRotateUnit={(dir) =>
+                commitGameState(rotateTacticalUnit(gameStateRef.current, dir))
+              }
+              onTriggerUltimate={() =>
+                commitGameState(triggerUltimateMagic(gameStateRef.current))
+              }
+              onEndTurn={() =>
+                commitGameState(endPlayerTacticalTurn(gameStateRef.current))
+              }
               onFlee={() => commitGameState(fleeWildBattle(gameStateRef.current))}
               onFinishBattle={() => commitGameState(finishBattle(gameStateRef.current))}
             />
           )}
 
-          {/* In-Game Menu (Party, Pokédex, Bag, Editor Switch) */}
+          {/* In-Game Menu (Party, Bestiario, Bag, Incubadora, Editor Switch) */}
           <GameMenuModal
             open={menuOpen}
             initialTab={menuInitialTab}
@@ -1196,6 +1471,17 @@ export default function App() {
             onClose={() => setMenuOpen(false)}
             onUsePotionOnParty={(idx) =>
               commitGameState(usePotionOutOfBattle(gameStateRef.current, idx))
+            }
+            onRebirthCreature={(idx) => {
+              const res = rebirthCreatureInParty(gameStateRef.current, idx);
+              if (res.error) {
+                commitGameState({ ...gameStateRef.current, toastMessage: res.error });
+              } else {
+                commitGameState(res.nextState);
+              }
+            }}
+            onOpenIncubator={() =>
+              commitGameState({ ...gameStateRef.current, incubatorModalOpen: true })
             }
             onOpenEditor={() => switchAppMode('editor')}
             onSaveGame={() => {
@@ -1222,7 +1508,7 @@ export default function App() {
           aria-label="Juego en pausa"
           className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/85 p-4 pointer-events-auto"
         >
-          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 space-y-4">
+          <div className="animate-pop-in w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 space-y-4">
             <h2 className="font-display text-xl font-bold text-slate-50 text-center">
               Aventura en Pausa
             </h2>
@@ -1849,6 +2135,17 @@ export default function App() {
             </div>
           </div>
         </>
+      )}
+
+      {/* Non-blocking cinematic transition veil for map warps & battle entries */}
+      {transitionFlash && (
+        <div
+          key={transitionFlash.id}
+          aria-hidden="true"
+          className={`fixed inset-0 z-50 pointer-events-none animate-transition-veil ${
+            transitionFlash.kind === 'battle' ? 'bg-amber-950/90' : 'bg-slate-950'
+          }`}
+        />
       )}
     </div>
   );
