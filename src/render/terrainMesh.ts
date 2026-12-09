@@ -6,9 +6,10 @@
 import * as THREE from 'three';
 import { RgbaImage } from '../../tools/atlasGenerator';
 import { buildGroundInstanceBatch, BuildGroundInstancesOptions } from '../terrain/blend';
-import { generateTilesetAtlases } from '../terrain/proceduralTextures';
+import { generateTilesetAtlasesCached } from '../terrain/proceduralTextures';
 import { TextureMappingTable } from '../terrain/textureRegistry';
 import { TILE_SIZE, TerrainMapData } from '../terrain/types';
+import { getMapDimensionsInTiles } from '../terrain/grid';
 import { TERRAIN_FRAGMENT_SHADER, TERRAIN_VERTEX_SHADER } from './terrainShaders';
 
 /**
@@ -65,6 +66,25 @@ export interface InstancedGroundResult {
   dispose: () => void;
 }
 
+export interface InstancedGroundChunk {
+  mesh: THREE.InstancedMesh;
+  tx: number;
+  ty: number;
+  width: number;
+  height: number;
+  tileCount: number;
+}
+
+export interface ChunkedInstancedGroundResult {
+  chunks: InstancedGroundChunk[];
+  textureArray: THREE.DataArrayTexture;
+  material: THREE.ShaderMaterial;
+  atlasWidth: number;
+  atlasHeight: number;
+  tileCount: number;
+  dispose: () => void;
+}
+
 export interface CreateInstancedGroundOptions extends BuildGroundInstancesOptions {
   tileResolution?: number;
   extended8x4?: boolean;
@@ -73,12 +93,43 @@ export interface CreateInstancedGroundOptions extends BuildGroundInstancesOption
   textureTable?: TextureMappingTable;
   cachedTextureArray?: THREE.DataArrayTexture;
   cachedAtlasSize?: { width: number; height: number };
+  /** Chunk size in tiles for frustum culling (default 16). */
+  chunkSize?: number;
 }
 
-export function createInstancedGroundMesh(
+function createGroundMaterial(
+  map: TerrainMapData,
+  textureArray: THREE.DataArrayTexture,
+  atlasWidth: number,
+  atlasHeight: number,
+  extended8x4: boolean,
+  options: CreateInstancedGroundOptions
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: TERRAIN_VERTEX_SHADER,
+    fragmentShader: TERRAIN_FRAGMENT_SHADER,
+    wireframe: Boolean(options.wireframe),
+    uniforms: {
+      uTileSize: { value: TILE_SIZE },
+      uMapOffset: { value: new THREE.Vector2(map.offsetX, map.offsetY) },
+      uTerrainAtlasArray: { value: textureArray },
+      uAtlasSize: { value: new THREE.Vector2(atlasWidth, atlasHeight) },
+      uAtlasCols: { value: extended8x4 ? 8.0 : 4.0 },
+      uShowGrid: { value: options.showGrid ? 1.0 : 0.0 },
+      uWireframeTint: { value: options.wireframe ? 1.0 : 0.0 },
+      uSunDirection: { value: new THREE.Vector3(0.45, -0.55, 0.72).normalize() },
+      uSunColor: { value: new THREE.Color('#fff1d6') },
+      uSkyColor: { value: new THREE.Color('#9ec4e8') },
+      uGroundAmbientColor: { value: new THREE.Color('#5a5042') },
+    },
+  });
+}
+
+export async function createInstancedGroundMesh(
   map: TerrainMapData,
   options: CreateInstancedGroundOptions = {}
-): InstancedGroundResult {
+): Promise<InstancedGroundResult> {
   const tileResolution =
     options.tileResolution ?? (map.groundTextures.length > 16 ? 64 : 128);
   const extended8x4 = options.extended8x4 ?? false;
@@ -94,7 +145,7 @@ export function createInstancedGroundMesh(
     atlasHeight = options.cachedAtlasSize.height;
     ownsTextureArray = false;
   } else {
-    const generated = generateTilesetAtlases(map.groundTextures, {
+    const generated = await generateTilesetAtlasesCached(map.groundTextures, {
       tileSize: tileResolution,
       extended8x4,
       textureTable: options.textureTable,
@@ -118,25 +169,7 @@ export function createInstancedGroundMesh(
   geometry.setAttribute('aTexVariants', new THREE.InstancedBufferAttribute(batch.texVariants, 4));
   geometry.setAttribute('aCornerEdgeMask', new THREE.InstancedBufferAttribute(batch.cornerEdgeMask, 4));
 
-  const material = new THREE.ShaderMaterial({
-    glslVersion: THREE.GLSL3,
-    vertexShader: TERRAIN_VERTEX_SHADER,
-    fragmentShader: TERRAIN_FRAGMENT_SHADER,
-    wireframe: Boolean(options.wireframe),
-    uniforms: {
-      uTileSize: { value: TILE_SIZE },
-      uMapOffset: { value: new THREE.Vector2(map.offsetX, map.offsetY) },
-      uTerrainAtlasArray: { value: textureArray },
-      uAtlasSize: { value: new THREE.Vector2(atlasWidth, atlasHeight) },
-      uAtlasCols: { value: extended8x4 ? 8.0 : 4.0 },
-      uShowGrid: { value: options.showGrid ? 1.0 : 0.0 },
-      uWireframeTint: { value: options.wireframe ? 1.0 : 0.0 },
-      uSunDirection: { value: new THREE.Vector3(0.45, -0.55, 0.72).normalize() },
-      uSunColor: { value: new THREE.Color('#fff1d6') },
-      uSkyColor: { value: new THREE.Color('#9ec4e8') },
-      uGroundAmbientColor: { value: new THREE.Color('#5a5042') },
-    },
-  });
+  const material = createGroundMaterial(map, textureArray, atlasWidth, atlasHeight, extended8x4, options);
 
   const mesh = new THREE.InstancedMesh(geometry, material, Math.max(1, batch.tileCount));
   mesh.count = batch.tileCount;
@@ -156,6 +189,118 @@ export function createInstancedGroundMesh(
     dispose: () => {
       geometry.dispose();
       material.dispose();
+      if (ownsTextureArray) {
+        textureArray.dispose();
+      }
+    },
+  };
+}
+
+/**
+ * Creates ground terrain split into chunks for frustum culling.
+ * Each chunk is a separate InstancedMesh positioned at its world offset,
+ * so Three.js can cull entire chunks outside the camera frustum.
+ */
+export async function createInstancedGroundMeshChunked(
+  map: TerrainMapData,
+  options: CreateInstancedGroundOptions = {}
+): Promise<ChunkedInstancedGroundResult> {
+  const { width, height } = getMapDimensionsInTiles(map);
+  const chunkSize = Math.max(1, options.chunkSize ?? 16);
+  const tileResolution =
+    options.tileResolution ?? (map.groundTextures.length > 16 ? 64 : 128);
+  const extended8x4 = options.extended8x4 ?? false;
+
+  let textureArray: THREE.DataArrayTexture;
+  let atlasWidth: number;
+  let atlasHeight: number;
+  let ownsTextureArray = true;
+
+  if (options.cachedTextureArray && options.cachedAtlasSize) {
+    textureArray = options.cachedTextureArray;
+    atlasWidth = options.cachedAtlasSize.width;
+    atlasHeight = options.cachedAtlasSize.height;
+    ownsTextureArray = false;
+  } else {
+    const generated = await generateTilesetAtlasesCached(map.groundTextures, {
+      tileSize: tileResolution,
+      extended8x4,
+      textureTable: options.textureTable,
+    });
+    atlasWidth = generated.atlasWidth;
+    atlasHeight = generated.atlasHeight;
+    textureArray = createTerrainDataArrayTexture(generated.atlases, atlasWidth, atlasHeight);
+  }
+
+  const material = createGroundMaterial(map, textureArray, atlasWidth, atlasHeight, extended8x4, options);
+
+  const chunks: InstancedGroundChunk[] = [];
+  let totalTileCount = 0;
+  const geometry = createTileQuadGeometry();
+
+  for (let cy = 0; cy < height; cy += chunkSize) {
+    for (let cx = 0; cx < width; cx += chunkSize) {
+      const cw = Math.min(chunkSize, width - cx);
+      const ch = Math.min(chunkSize, height - cy);
+
+      const batch = buildGroundInstanceBatch(map, {
+        blightTextureIndex: options.blightTextureIndex ?? map.groundTextures.length,
+        cliffGroundTextureMap: options.cliffGroundTextureMap,
+        extendedAtlas: extended8x4,
+        excludedTiles: options.excludedTiles,
+        chunkRect: { tx: cx, ty: cy, width: cw, height: ch },
+      });
+
+      if (batch.tileCount === 0) continue;
+
+      const chunkGeo = geometry.clone();
+      chunkGeo.setAttribute('aTileCoord', new THREE.InstancedBufferAttribute(batch.tileCoords, 2));
+      chunkGeo.setAttribute('aCornerHeights', new THREE.InstancedBufferAttribute(batch.cornerHeights, 4));
+      chunkGeo.setAttribute('aTexLayers', new THREE.InstancedBufferAttribute(batch.texLayers, 4));
+      chunkGeo.setAttribute('aTexVariants', new THREE.InstancedBufferAttribute(batch.texVariants, 4));
+      chunkGeo.setAttribute('aCornerEdgeMask', new THREE.InstancedBufferAttribute(batch.cornerEdgeMask, 4));
+
+      // Position the chunk mesh at its world offset so frustum culling works per-chunk
+      const chunkOffsetX = map.offsetX + cx * TILE_SIZE;
+      const chunkOffsetY = map.offsetY + cy * TILE_SIZE;
+      const mesh = new THREE.InstancedMesh(chunkGeo, material, Math.max(1, batch.tileCount));
+      mesh.count = batch.tileCount;
+      mesh.frustumCulled = true;
+      mesh.position.set(chunkOffsetX, chunkOffsetY, 0);
+      mesh.updateMatrixWorld();
+
+      const identity = new THREE.Matrix4();
+      for (let i = 0; i < batch.tileCount; i++) {
+        mesh.setMatrixAt(i, identity);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+
+      totalTileCount += batch.tileCount;
+      chunks.push({
+        mesh,
+        tx: cx,
+        ty: cy,
+        width: cw,
+        height: ch,
+        tileCount: batch.tileCount,
+      });
+    }
+  }
+
+  return {
+    chunks,
+    textureArray,
+    material,
+    atlasWidth,
+    atlasHeight,
+    tileCount: totalTileCount,
+    dispose: () => {
+      geometry.dispose();
+      material.dispose();
+      for (const chunk of chunks) {
+        chunk.mesh.geometry.dispose();
+        (chunk.mesh.material as THREE.Material).dispose();
+      }
       if (ownsTextureArray) {
         textureArray.dispose();
       }

@@ -137,7 +137,7 @@ export interface WaterInstanceBatch {
   tileCount: number;
   shallowTileCount: number;
   deepTileCount: number;
-  /** (tx, ty) per instance, length = tileCount * 2 */
+  /** (tx, ty) per instance, length = tileCount * 2. Relative to chunk origin if chunkRect is set. */
   tileCoords: Float32Array;
   /** (wzTL, wzTR, wzBR, wzBL) per instance, length = tileCount * 4 */
   waterCornerHeights: Float32Array;
@@ -147,15 +147,31 @@ export interface WaterInstanceBatch {
   cornerLayerOffsets: Float32Array;
   /** (flagTL, flagTR, flagBR, flagBL) 1.0 if vertex has isWater else 0.0, length = tileCount * 4 */
   cornerWaterFlags: Float32Array;
+  /** Chunk origin tile (tx, ty) when chunkRect was used, otherwise (0, 0). */
+  chunkOrigin: { tx: number; ty: number };
 }
 
 /**
  * Extracts instanced GPU data for all water tiles in the map.
  * Pure TypeScript (no Three.js dependency).
  */
-export function buildWaterInstanceBatch(map: TerrainMapData): WaterInstanceBatch {
+export function buildWaterInstanceBatch(
+  map: TerrainMapData,
+  options?: { chunkRect?: { tx: number; ty: number; width: number; height: number } }
+): WaterInstanceBatch {
   const { width, height } = getMapDimensionsInTiles(map);
-  const maxTiles = width * height;
+
+  // Chunk rectangle: when provided, only build instances for this sub-region
+  const chunkTx = options?.chunkRect?.tx ?? 0;
+  const chunkTy = options?.chunkRect?.ty ?? 0;
+  const chunkWidth = options?.chunkRect?.width ?? width;
+  const chunkHeight = options?.chunkRect?.height ?? height;
+  const startTx = Math.max(0, chunkTx);
+  const startTy = Math.max(0, chunkTy);
+  const endTx = Math.min(width, chunkTx + chunkWidth);
+  const endTy = Math.min(height, chunkTy + chunkHeight);
+
+  const maxTiles = (endTx - startTx) * (endTy - startTy);
 
   const tileCoords = new Float32Array(maxTiles * 2);
   const waterCornerHeights = new Float32Array(maxTiles * 4);
@@ -167,8 +183,8 @@ export function buildWaterInstanceBatch(map: TerrainMapData): WaterInstanceBatch
   let shallowTileCount = 0;
   let deepTileCount = 0;
 
-  for (let ty = 0; ty < height; ty++) {
-    for (let tx = 0; tx < width; tx++) {
+  for (let ty = startTy; ty < endTy; ty++) {
+    for (let tx = startTx; tx < endTx; tx++) {
       const corners = getTileCorners(map, tx, ty);
       if (!tileHasWater(corners)) {
         continue;
@@ -201,8 +217,9 @@ export function buildWaterInstanceBatch(map: TerrainMapData): WaterInstanceBatch
       const c2 = count * 2;
       const c4 = count * 4;
 
-      tileCoords[c2] = tx;
-      tileCoords[c2 + 1] = ty;
+      // Relative tileCoords when chunkRect is set
+      tileCoords[c2] = tx - chunkTx;
+      tileCoords[c2 + 1] = ty - chunkTy;
 
       waterCornerHeights[c4] = wzTL;
       waterCornerHeights[c4 + 1] = wzTR;
@@ -237,5 +254,6 @@ export function buildWaterInstanceBatch(map: TerrainMapData): WaterInstanceBatch
     groundCornerHeights: groundCornerHeights.subarray(0, count * 4),
     cornerLayerOffsets: cornerLayerOffsets.subarray(0, count * 4),
     cornerWaterFlags: cornerWaterFlags.subarray(0, count * 4),
+    chunkOrigin: { tx: chunkTx, ty: chunkTy },
   };
 }

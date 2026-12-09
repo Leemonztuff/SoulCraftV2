@@ -32,8 +32,8 @@ import { W3ICameraBounds } from '../terrain/w3xParsers';
 import { BrushCursorOverlay } from './brushCursor';
 import { CliffAndRampRenderGroup, createCliffAndRampRenderGroup } from './cliffGeometry';
 import { SelectionVisualOverlay } from './selectionFeedback';
-import { createInstancedGroundMesh, InstancedGroundResult } from './terrainMesh';
-import { createInstancedWaterMesh, InstancedWaterResult } from './waterMesh';
+import { createInstancedGroundMeshChunked, ChunkedInstancedGroundResult } from './terrainMesh';
+import { createInstancedWaterMeshChunked, ChunkedInstancedWaterResult } from './waterMesh';
 import {
   W3xOverlayOptions,
   W3xOverlayRenderResult,
@@ -177,9 +177,9 @@ export class TerrainSceneController {
   private cachedCliffTexKey = '';
   private cachedCliffTexArray: THREE.DataArrayTexture | null = null;
 
-  private groundResult: InstancedGroundResult | null = null;
+  private groundResult: ChunkedInstancedGroundResult | null = null;
   private cliffResult: CliffAndRampRenderGroup | null = null;
-  private waterResult: InstancedWaterResult | null = null;
+  private waterResult: ChunkedInstancedWaterResult | null = null;
   private overlayResult: W3xOverlayRenderResult | null = null;
 
   private readonly animStartTime = performance.now();
@@ -230,6 +230,7 @@ export class TerrainSceneController {
   private virtualJoyX = 0;
   private virtualJoyY = 0;
   private lastTickTime = performance.now();
+  private hoverDebounceTimer = 0;
   private readonly onGamePlayerStep?: (
     nextX: number,
     nextY: number,
@@ -384,7 +385,7 @@ export class TerrainSceneController {
     this.onModelsSnapshot?.(this.modelRegistry.getSnapshot());
     void this.modelRegistry.initialize({ preload: true });
 
-    this.setMap(initialMap, {
+    void this.setMap(initialMap, {
       showGrid: this.currentShowGrid,
       wireframe: this.currentWireframe,
       textureTable: options?.textureTable,
@@ -629,7 +630,9 @@ export class TerrainSceneController {
 
   private disposeMeshesOnly(): void {
     if (this.waterResult) {
-      this.scene.remove(this.waterResult.mesh);
+      for (const chunk of this.waterResult.chunks) {
+        this.scene.remove(chunk.mesh);
+      }
       this.waterResult.dispose();
       this.waterResult = null;
     }
@@ -641,7 +644,9 @@ export class TerrainSceneController {
     }
 
     if (this.groundResult) {
-      this.scene.remove(this.groundResult.mesh);
+      for (const chunk of this.groundResult.chunks) {
+        this.scene.remove(chunk.mesh);
+      }
       this.groundResult.dispose();
       this.groundResult = null;
     }
@@ -661,7 +666,7 @@ export class TerrainSceneController {
     }
   }
 
-  private buildTerrainMeshes(preserveCachedTextures: boolean): void {
+  private async buildTerrainMeshes(preserveCachedTextures: boolean): Promise<void> {
     const map = this.currentMap;
     const groundKey = `${map.groundTextures.join(',')}:${map.groundTextures.length > 16 ? 64 : 128}:${this.currentExtended8x4 ? 1 : 0}`;
     const cliffKey = map.cliffTextures.join(',');
@@ -688,7 +693,7 @@ export class TerrainSceneController {
     const layout = analyzeCliffsAndRamps(map);
 
     const hasGroundCache = Boolean(this.cachedGroundTexArray && this.cachedGroundAtlasSize);
-    this.groundResult = createInstancedGroundMesh(map, {
+    this.groundResult = await createInstancedGroundMeshChunked(map, {
       showGrid: this.currentShowGrid,
       wireframe: this.currentWireframe,
       extended8x4: this.currentExtended8x4,
@@ -696,6 +701,7 @@ export class TerrainSceneController {
       textureTable: this.currentTextureTable,
       cachedTextureArray: hasGroundCache ? this.cachedGroundTexArray! : undefined,
       cachedAtlasSize: hasGroundCache ? this.cachedGroundAtlasSize! : undefined,
+      chunkSize: 16,
     });
 
     if (!hasGroundCache) {
@@ -707,18 +713,22 @@ export class TerrainSceneController {
       const texRef = this.groundResult.textureArray;
       this.groundResult.dispose = () => {
         if (this.cachedGroundTexArray === texRef) {
-          // Keep cached TextureArray alive across geometry rebuilds; manually dispose geometry/material
-          this.groundResult?.mesh.geometry.dispose();
+          // Keep cached TextureArray alive across geometry rebuilds; manually dispose chunk geometries/materials
+          for (const chunk of this.groundResult?.chunks ?? []) {
+            chunk.mesh.geometry.dispose();
+          }
           this.groundResult?.material.dispose();
         } else {
           originalDispose();
         }
       };
     }
-    this.scene.add(this.groundResult.mesh);
+    for (const chunk of this.groundResult.chunks) {
+      this.scene.add(chunk.mesh);
+    }
 
     const hasCliffCache = Boolean(this.cachedCliffTexArray);
-    this.cliffResult = createCliffAndRampRenderGroup(
+    this.cliffResult = await createCliffAndRampRenderGroup(
       map,
       layout,
       this.groundResult.textureArray,
@@ -751,14 +761,17 @@ export class TerrainSceneController {
     }
     this.scene.add(this.cliffResult.group);
 
-    this.waterResult = createInstancedWaterMesh(map, {
+    this.waterResult = createInstancedWaterMeshChunked(map, {
       showGrid: this.currentShowGrid,
       wireframe: this.currentWireframe,
+      chunkSize: 16,
     });
-    this.scene.add(this.waterResult.mesh);
+    for (const chunk of this.waterResult.chunks) {
+      this.scene.add(chunk.mesh);
+    }
   }
 
-  public setMap(
+  public async setMap(
     map: TerrainMapData,
     options?: {
       showGrid?: boolean;
@@ -768,7 +781,7 @@ export class TerrainSceneController {
       extras?: ImportedMapExtras | null;
       frameCamera?: boolean;
     }
-  ): void {
+  ): Promise<void> {
     const tableChanged =
       options?.textureTable !== undefined && options.textureTable !== this.currentTextureTable;
 
@@ -781,7 +794,7 @@ export class TerrainSceneController {
       this.currentExtras = options.extras ?? null;
     }
 
-    this.buildTerrainMeshes(!tableChanged);
+    await this.buildTerrainMeshes(!tableChanged);
     this.rebuildOverlay();
     this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
 
@@ -799,8 +812,8 @@ export class TerrainSceneController {
    * Rebuilds terrain ground, cliff, ramp, and water geometry instantaneously after
    * brush edits or undo/redo while reusing cached texture arrays.
    */
-  public refreshTerrainGeometry(): void {
-    this.buildTerrainMeshes(true);
+  public async refreshTerrainGeometry(): Promise<void> {
+    await this.buildTerrainMeshes(true);
     this.rebuildOverlay();
     for (const rec of this.placedObjectRecords) {
       rec.worldZ = sampleTerrainWorldZ(this.currentMap, rec.worldX, rec.worldY);
@@ -1295,6 +1308,20 @@ export class TerrainSceneController {
     return hit;
   }
 
+  /**
+   * Debounced wrapper around {@link updateHoverAtPointer} to limit raycast
+   * calls while the pointer moves continuously over the terrain.
+   */
+  private handlePointerMoveDebounced(clientX: number, clientY: number): void {
+    if (this.hoverDebounceTimer) {
+      window.clearTimeout(this.hoverDebounceTimer);
+    }
+    this.hoverDebounceTimer = window.setTimeout(() => {
+      this.hoverDebounceTimer = 0;
+      this.updateHoverAtPointer(clientX, clientY);
+    }, 16); // ~60fps cap for raycasting while moving
+  }
+
   private afterDraw(cb: () => void): void {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -1323,7 +1350,11 @@ export class TerrainSceneController {
     }
     this.renderBusy = true;
     this.frameId = requestAnimationFrame(() => {
-      if (this.disposed) return;
+      if (this.disposed || document.hidden) {
+        // Pausa el loop cuando la pestaña está oculta para ahorrar CPU/batería
+        this.renderBusy = false;
+        return;
+      }
       this.renderDirty = false;
 
       const nowMs = performance.now();
@@ -1797,7 +1828,7 @@ export class TerrainSceneController {
           this.activeStroke
         );
         if (changed.length > 0) {
-          this.refreshTerrainGeometry();
+          void this.refreshTerrainGeometry();
         }
       }
       return;
@@ -1908,6 +1939,8 @@ export class TerrainSceneController {
     }
 
     if (this.editorSettings.category === 'navigate') {
+      // Debounce pure navigation hover raycasting to avoid excessive CPU
+      this.handlePointerMoveDebounced(e.clientX, e.clientY);
       return;
     }
 
@@ -1929,7 +1962,7 @@ export class TerrainSceneController {
           this.activeStroke
         );
         if (changed.length > 0) {
-          this.refreshTerrainGeometry();
+          void this.refreshTerrainGeometry();
         }
       }
     }

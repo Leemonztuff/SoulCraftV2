@@ -15,7 +15,7 @@ import { TerrainMapData } from './types';
 
 export interface GroundInstanceBatch {
   tileCount: number;
-  /** (tx, ty) per instance, length = tileCount * 2 */
+  /** (tx, ty) per instance, length = tileCount * 2. Relative to chunk origin if chunkRect is set. */
   tileCoords: Float32Array;
   /** (zTL, zTR, zBR, zBL) per instance, length = tileCount * 4 */
   cornerHeights: Float32Array;
@@ -25,6 +25,8 @@ export interface GroundInstanceBatch {
   texVariants: Float32Array;
   /** (edgeTL, edgeTR, edgeBR, edgeBL) map-edge darkening factor, length = tileCount * 4 */
   cornerEdgeMask: Float32Array;
+  /** Chunk origin tile (tx, ty) when chunkRect was used, otherwise (0, 0). */
+  chunkOrigin: { tx: number; ty: number };
 }
 
 export interface BuildGroundInstancesOptions {
@@ -36,6 +38,9 @@ export interface BuildGroundInstancesOptions {
   extendedAtlas?: boolean;
   /** Tile keys ("tx,ty") occupied by ramps or other transitions to exclude from flat ground. */
   excludedTiles?: ReadonlySet<string>;
+  /** Optional chunk rectangle { tx, ty, width, height } to only build instances for a sub-region.
+   * When provided, tileCoords are relative to the chunk origin (tx, ty). */
+  chunkRect?: { tx: number; ty: number; width: number; height: number };
 }
 
 /**
@@ -47,8 +52,19 @@ export function buildGroundInstanceBatch(
   options: BuildGroundInstancesOptions = {}
 ): GroundInstanceBatch {
   const { width, height } = getMapDimensionsInTiles(map);
-  const maxTiles = width * height;
   const blightIdx = options.blightTextureIndex ?? map.groundTextures.length;
+
+  // Chunk rectangle: when provided, only build instances for this sub-region
+  const chunkTx = options.chunkRect?.tx ?? 0;
+  const chunkTy = options.chunkRect?.ty ?? 0;
+  const chunkWidth = options.chunkRect?.width ?? width;
+  const chunkHeight = options.chunkRect?.height ?? height;
+  const startTx = Math.max(0, chunkTx);
+  const startTy = Math.max(0, chunkTy);
+  const endTx = Math.min(width, chunkTx + chunkWidth);
+  const endTy = Math.min(height, chunkTy + chunkHeight);
+
+  const maxTiles = (endTx - startTx) * (endTy - startTy);
 
   // Pre-compute effective texture per vertex once (O(W*H))
   const effectiveTex = new Int16Array(map.widthInVertices * map.heightInVertices);
@@ -70,8 +86,8 @@ export function buildGroundInstanceBatch(
 
   let count = 0;
 
-  for (let ty = 0; ty < height; ty++) {
-    for (let tx = 0; tx < width; tx++) {
+  for (let ty = startTy; ty < endTy; ty++) {
+    for (let tx = startTx; tx < endTx; tx++) {
       if (options.excludedTiles?.has(`${tx},${ty}`)) {
         continue;
       }
@@ -103,8 +119,9 @@ export function buildGroundInstanceBatch(
       const c2 = count * 2;
       const c4 = count * 4;
 
-      tileCoords[c2] = tx;
-      tileCoords[c2 + 1] = ty;
+      // Relative tileCoords when chunkRect is set
+      tileCoords[c2] = tx - chunkTx;
+      tileCoords[c2 + 1] = ty - chunkTy;
 
       cornerHeights[c4] = getVertexGroundZ(corners.tl);
       cornerHeights[c4 + 1] = getVertexGroundZ(corners.tr);
@@ -137,5 +154,6 @@ export function buildGroundInstanceBatch(
     texLayers: texLayers.subarray(0, count * 4),
     texVariants: texVariants.subarray(0, count * 4),
     cornerEdgeMask: cornerEdgeMask.subarray(0, count * 4),
+    chunkOrigin: { tx: chunkTx, ty: chunkTy },
   };
 }

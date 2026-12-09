@@ -11,6 +11,11 @@ import {
   TextureStyle,
   resolveTextureEntry,
 } from './textureRegistry';
+import {
+  generateCacheKey,
+  getCachedAtlases,
+  setCachedAtlases,
+} from './textureCache';
 
 function hashTile(ix: number, iy: number, period: number, seed: number): number {
   const px = ((ix % period) + period) % period;
@@ -269,4 +274,105 @@ export function generateCliffRockTextures(
     return generateProceduralTile(id, size, 300 + idx * 51, textureTable);
   });
   return { ids, textures, size, unknownCodes };
+}
+
+/**
+ * Versión con caché IndexedDB de {@link generateTilesetAtlases}.
+ * Si existe una entrada en caché para los parámetros dados, la reutiliza
+ * evitando la costosa regeneración píxel a píxel en CPU.
+ * En caso contrario, genera los atlases y los guarda en caché para futuras recargas.
+ */
+export async function generateTilesetAtlasesCached(
+  groundTextureIds: string[],
+  options: {
+    tileSize?: number;
+    extended8x4?: boolean;
+    textureTable?: TextureMappingTable;
+  } = {}
+): Promise<{
+  ids: string[];
+  atlases: RgbaImage[];
+  atlasWidth: number;
+  atlasHeight: number;
+  unknownCodes: string[];
+}> {
+  const tileSize = options.tileSize ?? 128;
+  const extended8x4 = options.extended8x4 ?? false;
+  const textureTable = options.textureTable ?? DEFAULT_TEXTURE_MAPPING_TABLE;
+  const allIds = [...groundTextureIds, 'Blight'];
+  const key = generateCacheKey(allIds, tileSize, extended8x4);
+
+  const cached = await getCachedAtlases(key);
+  if (cached) {
+    return {
+      ids: cached.ids,
+      atlases: cached.atlases.map((data) => ({
+        width: cached.atlasWidth,
+        height: cached.atlasHeight,
+        data,
+      })),
+      atlasWidth: cached.atlasWidth,
+      atlasHeight: cached.atlasHeight,
+      unknownCodes: cached.unknownCodes,
+    };
+  }
+
+  // No hay caché: generar y guardar
+  const generated = generateTilesetAtlases(groundTextureIds, {
+    tileSize,
+    extended8x4,
+    textureTable,
+  });
+
+  void setCachedAtlases(key, {
+    atlases: generated.atlases.map((a) => new Uint8Array(a.data)),
+    atlasWidth: generated.atlasWidth,
+    atlasHeight: generated.atlasHeight,
+    ids: generated.ids,
+    unknownCodes: generated.unknownCodes,
+  }).catch(() => {
+    // Fallo silencioso: el caché es opcional
+  });
+
+  return generated;
+}
+
+/**
+ * Versión con caché IndexedDB de {@link generateCliffRockTextures}.
+ */
+export async function generateCliffRockTexturesCached(
+  cliffTextureIds: string[],
+  size = 128,
+  textureTable: TextureMappingTable = DEFAULT_TEXTURE_MAPPING_TABLE
+): Promise<{ ids: string[]; textures: RgbaImage[]; size: number; unknownCodes: string[] }> {
+  const ids = cliffTextureIds.length > 0 ? cliffTextureIds : ['CLdi', 'CLgr'];
+  const key = generateCacheKey(ids, size, false);
+
+  const cached = await getCachedAtlases(key);
+  if (cached) {
+    return {
+      ids: cached.ids,
+      textures: cached.atlases.map((data) => ({
+        width: cached.atlasWidth,
+        height: cached.atlasHeight,
+        data,
+      })),
+      size: cached.atlasWidth,
+      unknownCodes: cached.unknownCodes,
+    };
+  }
+
+  const generated = generateCliffRockTextures(ids, size, textureTable);
+
+  void setCachedAtlases(key, {
+    atlases: generated.textures.map((t) => new Uint8Array(t.data)),
+    atlasWidth: generated.size,
+    atlasHeight: generated.size,
+    ids: generated.ids,
+    unknownCodes: generated.unknownCodes,
+  }).catch(() => {
+    // Fallo silencioso
+  });
+
+  return generated;
 }

@@ -363,3 +363,76 @@ export function loadMapFromFileBytes(
     },
   };
 }
+
+/**
+ * Versión asíncrona de {@link loadMapFromFileBytes} que ejecuta el parseo
+ * del mapa en un Web Worker, evitando bloquear el hilo principal en mapas grandes.
+ *
+ * Si el entorno no soporta Workers (SSR, workers deshabilitados), hace fallback
+ * a la implementación síncrona {@link loadMapFromFileBytes}.
+ *
+ * @param input  Bytes del archivo .w3e / .w3x / .w3m
+ * @param fileName  Nombre original del archivo (usado para detectar contenedor)
+ * @param textureTable  Tabla de mapeo de texturas
+ * @returns Promise que resuelve con el {@link ImportedMapBundle}
+ */
+export async function loadMapFromFileBytesAsync(
+  input: ArrayBuffer | Uint8Array,
+  fileName: string,
+  textureTable: TextureMappingTable = DEFAULT_TEXTURE_MAPPING_TABLE
+): Promise<ImportedMapBundle> {
+  const bytes =
+    input instanceof Uint8Array ? input : new Uint8Array(input);
+
+  // Fallback síncrono si no hay soporte para Worker
+  if (typeof Worker === 'undefined') {
+    return loadMapFromFileBytes(bytes, fileName, textureTable);
+  }
+
+  let worker: Worker;
+  try {
+    worker = new Worker(new URL('./mapParserWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+  } catch {
+    // El entorno no permite crear workers (ej. CSP estricto): fallback síncrono
+    return loadMapFromFileBytes(bytes, fileName, textureTable);
+  }
+
+  return new Promise<ImportedMapBundle>((resolve, reject) => {
+    // Transferir el ArrayBuffer para evitar copia; si es una vista parcial,
+    // copiamos primero al buffer subyacente completo.
+    const transferable = bytes.buffer.slice(0) as ArrayBuffer;
+    const transferList: ArrayBuffer[] = [transferable];
+
+    let resolved = false;
+    const onMessage = (event: MessageEvent<{
+      id: number;
+      success: boolean;
+      bundle?: ImportedMapBundle;
+      error?: string;
+    }>) => {
+      if (resolved) return;
+      resolved = true;
+      worker.terminate();
+      if (event.data.success && event.data.bundle) {
+        resolve(event.data.bundle);
+      } else {
+        reject(new Error(event.data.error ?? 'Error desconocido al parsear el mapa'));
+      }
+    };
+    const onError = (err: ErrorEvent) => {
+      if (resolved) return;
+      resolved = true;
+      worker.terminate();
+      reject(err);
+    };
+
+    worker.onmessage = onMessage;
+    worker.onerror = onError;
+    worker.postMessage(
+      { id: 0, bytes: transferable, fileName, textureTable },
+      transferList
+    );
+  });
+}

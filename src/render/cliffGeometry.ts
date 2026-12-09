@@ -11,7 +11,7 @@ import {
   layerToWorldZ,
   parseCliffSignature,
 } from '../terrain/cliffs';
-import { generateCliffRockTextures } from '../terrain/proceduralTextures';
+import { generateCliffRockTexturesCached } from '../terrain/proceduralTextures';
 import { TextureMappingTable } from '../terrain/textureRegistry';
 import { TILE_SIZE, TerrainMapData } from '../terrain/types';
 import { CLIFF_FRAGMENT_SHADER, CLIFF_VERTEX_SHADER } from './cliffShaders';
@@ -279,11 +279,15 @@ export function buildRampPieceGeometry(ramp: RampPlacement, segmentsU = 8, segme
   return geometry;
 }
 
-export function createCliffRockDataArrayTexture(
+export async function createCliffRockDataArrayTexture(
   cliffTextureIds: string[],
   textureTable?: TextureMappingTable
-): THREE.DataArrayTexture {
-  const { textures, size } = generateCliffRockTextures(cliffTextureIds, 128, textureTable);
+): Promise<THREE.DataArrayTexture> {
+  const { textures, size } = await generateCliffRockTexturesCached(
+    cliffTextureIds,
+    128,
+    textureTable
+  );
   const depth = Math.max(1, textures.length);
   const layerByteSize = size * size * 4;
   const stacked = new Uint8Array(layerByteSize * depth);
@@ -315,7 +319,7 @@ export interface CliffAndRampRenderGroup {
   dispose: () => void;
 }
 
-export function createCliffAndRampRenderGroup(
+export async function createCliffAndRampRenderGroup(
   map: TerrainMapData,
   layout: CliffAndRampLayout,
   groundAtlasArray: THREE.DataArrayTexture,
@@ -326,11 +330,11 @@ export function createCliffAndRampRenderGroup(
     textureTable?: TextureMappingTable;
     cachedCliffRockArray?: THREE.DataArrayTexture;
   }
-): CliffAndRampRenderGroup {
+): Promise<CliffAndRampRenderGroup> {
   const ownsCliffArray = !options?.cachedCliffRockArray;
   const cliffRockArray =
     options?.cachedCliffRockArray ??
-    createCliffRockDataArrayTexture(map.cliffTextures, options?.textureTable);
+    (await createCliffRockDataArrayTexture(map.cliffTextures, options?.textureTable));
   const group = new THREE.Group();
 
   const material = new THREE.ShaderMaterial({

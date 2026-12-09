@@ -101,7 +101,7 @@ import { writeW3E } from './terrain/w3e';
 import {
   ImportedMapExtras,
   MapImportReport,
-  loadMapFromFileBytes,
+  loadMapFromFileBytesAsync,
   recomputeReportTextureWarnings,
 } from './terrain/w3xLoader';
 
@@ -484,7 +484,7 @@ export default function App() {
     }
 
     if (prevMapId !== next.player.mapId && appModeRef.current !== 'editor') {
-      controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
+      void controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
         showGrid: false,
         wireframe: false,
         textureTable,
@@ -709,7 +709,7 @@ export default function App() {
           }
 
           if (next.player.mapId !== prev.player.mapId) {
-            controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
+            void controllerRef.current?.setMap(WORLD_MAPS[next.player.mapId].terrain, {
               showGrid: false,
               wireframe: false,
               textureTable,
@@ -791,7 +791,7 @@ export default function App() {
       if (controller) {
         controller.setEditorGameMapPreview(mapId);
         controller.setAppMode('editor');
-        controller.setMap(nextTerrain, {
+        void controller.setMap(nextTerrain, {
           showGrid: displayRef.current.showGrid,
           wireframe: displayRef.current.wireframe,
           textureTable,
@@ -837,7 +837,7 @@ export default function App() {
         } else {
           controller.setEditorGameMapPreview(null);
           controller.setAppMode('editor');
-          controller.setMap(editorMapDataRef.current, {
+          void controller.setMap(editorMapDataRef.current, {
             showGrid: displayRef.current.showGrid,
             wireframe: displayRef.current.wireframe,
             textureTable,
@@ -851,7 +851,7 @@ export default function App() {
           gameStateRef.current = nextState;
           setGameState(nextState);
         }
-        controller.setMap(WORLD_MAPS[gameStateRef.current.player.mapId].terrain, {
+        void controller.setMap(WORLD_MAPS[gameStateRef.current.player.mapId].terrain, {
           showGrid: false,
           wireframe: false,
           textureTable,
@@ -875,7 +875,7 @@ export default function App() {
       lastSentEditorMapRef.current = null;
       return;
     }
-    controllerRef.current?.setMap(editorMapData, {
+    void controllerRef.current?.setMap(editorMapData, {
       showGrid: displayRef.current.showGrid,
       wireframe: displayRef.current.wireframe,
       textureTable,
@@ -935,7 +935,7 @@ export default function App() {
         undo: historyRef.current.undoCount,
         redo: historyRef.current.redoCount,
       });
-      controllerRef.current?.refreshTerrainGeometry();
+      void controllerRef.current?.refreshTerrainGeometry();
     }
   }, []);
 
@@ -945,7 +945,7 @@ export default function App() {
         undo: historyRef.current.undoCount,
         redo: historyRef.current.redoCount,
       });
-      controllerRef.current?.refreshTerrainGeometry();
+      void controllerRef.current?.refreshTerrainGeometry();
     }
   }, []);
 
@@ -1076,13 +1076,13 @@ export default function App() {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       if (!(reader.result instanceof ArrayBuffer)) return;
       try {
         if (editorSourceRef.current.kind === 'game') {
           syncActiveGameMapFromEditor();
         }
-        const bundle = loadMapFromFileBytes(reader.result, file.name, textureTable);
+        const bundle = await loadMapFromFileBytesAsync(reader.result, file.name, textureTable);
         historyRef.current.clear();
         setHistoryCounts({ undo: 0, redo: 0 });
         setErrorMessage(null);

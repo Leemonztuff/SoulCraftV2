@@ -38,6 +38,34 @@ export function getVertexGroundZ(vertex: TerrainVertex): number {
   return calculateGroundZ(vertex.groundHeight, vertex.layerHeight);
 }
 
+/**
+ * Precomputes ground Z values for all vertices into a Float32Array indexed by
+ * vertex index (vy * widthInVertices + vx). Reusing this typed array avoids
+ * recalculating `getVertexGroundZ` on every access during batch builds,
+ * raycasting, and walkability checks.
+ */
+export function precomputeVertexGroundZ(map: TerrainMapData): Float32Array {
+  const { widthInVertices, heightInVertices, vertices } = map;
+  const out = new Float32Array(widthInVertices * heightInVertices);
+  for (let i = 0; i < vertices.length; i++) {
+    out[i] = getVertexGroundZ(vertices[i]);
+  }
+  return out;
+}
+
+/**
+ * Precomputes water Z values for all vertices into a Float32Array indexed by
+ * vertex index (vy * widthInVertices + vx).
+ */
+export function precomputeVertexWaterZ(map: TerrainMapData): Float32Array {
+  const { widthInVertices, heightInVertices, vertices } = map;
+  const out = new Float32Array(widthInVertices * heightInVertices);
+  for (let i = 0; i < vertices.length; i++) {
+    out[i] = getVertexWaterZ(vertices[i]);
+  }
+  return out;
+}
+
 export function getVertexWaterZ(vertex: TerrainVertex): number {
   return calculateWaterZ(vertex.waterHeight);
 }
