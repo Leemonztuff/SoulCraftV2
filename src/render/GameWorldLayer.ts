@@ -628,25 +628,42 @@ export class GameWorldLayer {
     return objs;
   }
 
-  public dispose(): void {
+  public clearWorld(): void {
     for (const rig of this.npcRigs.values()) {
+      this.actorsGroup.remove(rig.root);
       disposeObject3DResources(rig.root);
     }
     this.npcRigs.clear();
+
     for (const m of this.interactableMeshes.values()) {
+      this.interactablesGroup.remove(m);
       disposeObject3DResources(m);
     }
     this.interactableMeshes.clear();
     this.interactableBeacons.clear();
+
     if (this.grassMesh) {
+      this.grassGroup.remove(this.grassMesh);
       this.grassMesh.geometry.dispose();
       (this.grassMesh.material as THREE.Material).dispose();
       this.grassMesh = null;
+    }
+    this.grassBaseTransforms = [];
+
+    while (this.propsGroup.children.length > 0) {
+      this.propsGroup.remove(this.propsGroup.children[0]);
     }
     for (const d of this.propDisposables) {
       d.dispose();
     }
     this.propDisposables = [];
+
+    this.currentMapId = null;
+    this.group.visible = false;
+  }
+
+  public dispose(): void {
+    this.clearWorld();
     disposeObject3DResources(this.playerRig.root);
     this.shadowTex.dispose();
   }

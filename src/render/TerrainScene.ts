@@ -240,6 +240,7 @@ export class TerrainSceneController {
   private gameWorldLayer: GameWorldLayer;
   private battleArenaLayer: BattleArenaLayer;
   private isBattleActive = false;
+  private explorationUnloadedForBattle = false;
   private battleDome: THREE.Mesh | null = null;
   private lastBattleMoveRayMs = 0;
 
@@ -376,22 +377,25 @@ export class TerrainSceneController {
     this.battleArenaLayer = new BattleArenaLayer(this.modelRegistry);
     this.scene.add(this.battleArenaLayer.group);
 
-    // Battle dome: fully opaque hemisphere that encloses the battle area,
-    // hiding the exploration world behind it so those meshes/assets/models
-    // don't need to be rendered during battle (saves GPU/CPU resources).
+    // Battle dome: hemisphere enclosing the battle arena in Z-up space.
+    // Rotated +PI/2 around X so the dome pole faces +Z (sky), with thetaLength = 0.65*PI
+    // so depressed terrain edges never show gaps at the horizon.
     this.fadeMaterial = new THREE.MeshBasicMaterial({
       color: '#1a2533',
-      transparent: false,
-      opacity: 1,
+      transparent: true,
+      opacity: 0,
       depthWrite: true,
       depthTest: true,
       side: THREE.BackSide, // render from inside so the player is enclosed
     });
-    // Radius ~3000 fully covers the 25x25 tactical grid centered on the player
-    // (diagonal from center to corner ≈ 2263 units) with margin.
-    const domeGeo = new THREE.SphereGeometry(3000, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2);
+    // Radius ~3000 fully covers the tactical grid centered on the player with margin.
+    const domeGeo = new THREE.SphereGeometry(3000, 32, 16, 0, Math.PI * 2, 0, Math.PI * 0.65);
+    domeGeo.rotateX(Math.PI / 2);
     this.battleDome = new THREE.Mesh(domeGeo, this.fadeMaterial);
-    this.battleDome.position.set(0, 0, 0); // centered on player at ground level
+    const initDomeX = this.gameStateSnapshot?.player.worldX ?? 0;
+    const initDomeY = this.gameStateSnapshot?.player.worldY ?? 0;
+    const initDomeZ = sampleTerrainWorldZ(this.currentMap, initDomeX, initDomeY);
+    this.battleDome.position.set(initDomeX, initDomeY, initDomeZ);
     this.battleDome.visible = false;
     this.scene.add(this.battleDome);
 
@@ -420,7 +424,6 @@ export class TerrainSceneController {
       if (this.disposed) return;
       this.onModelsSnapshot?.(snapshot);
       this.refreshPlacedPropsFromRegistry();
-      this.gameWorldLayer.rebuildMapProps();
       if (this.isBattleActive && this.gameStateSnapshot?.battle) {
         this.battleArenaLayer.setupBattleOnWorld(
           this.currentMap,
@@ -428,9 +431,11 @@ export class TerrainSceneController {
           this.gameStateSnapshot.player.worldX,
           this.gameStateSnapshot.player.worldY
         );
-      }
-      if (this.currentExtras) {
-        this.rebuildOverlay();
+      } else {
+        this.gameWorldLayer.rebuildMapProps();
+        if (this.currentExtras) {
+          this.rebuildOverlay();
+        }
       }
       this.requestRender();
     });
@@ -499,8 +504,10 @@ export class TerrainSceneController {
 
     if (isEditor && this.isBattleActive) {
       this.isBattleActive = false;
+      this.fadeTargetAlpha = 0;
       this.battleArenaLayer.clearArenaMeshes();
       this.battleArenaLayer.group.visible = false;
+      this.restoreExplorationWorld();
       this.cameraYawDeg = 0;
       this.desiredCameraYawDeg = 0;
     }
@@ -545,8 +552,8 @@ export class TerrainSceneController {
 
   public resetBattleCamera(): void {
     if (!this.isBattleActive) return;
-    this.desiredTargetX = 0;
-    this.desiredTargetY = -20;
+    this.desiredTargetX = this.battleCenterX;
+    this.desiredTargetY = this.battleCenterY - 20;
     this.desiredCameraDistance = 1140;
     this.desiredCameraPitchDeg = 42;
     this.desiredCameraYawDeg = -20;
@@ -565,8 +572,13 @@ export class TerrainSceneController {
         // Remember the player position as the tactical grid center
         this.battleCenterX = state.player.worldX;
         this.battleCenterY = state.player.worldY;
-        // Hide the exploration world layer so NPCs/props don't overlap with battle units
-        this.gameWorldLayer.group.visible = false;
+        // Completely deactivate/unload the exploration world while in battle
+        this.deactivateExplorationWorld();
+        if (this.battleDome) {
+          const domeZ = sampleTerrainWorldZ(this.currentMap, this.battleCenterX, this.battleCenterY);
+          this.battleDome.position.set(this.battleCenterX, this.battleCenterY, domeZ);
+          this.battleDome.visible = true;
+        }
         // Project the tactical grid on top of the current world terrain at the player's position
         this.battleArenaLayer.setupBattleOnWorld(
           this.currentMap,
@@ -583,7 +595,6 @@ export class TerrainSceneController {
           const focusPos = this.battleArenaLayer.getSelectedUnitWorldPos();
           if (focusPos) {
             // focusPos is already in absolute world coordinates (includes battleCenterX/Y)
-            // Do NOT scale by 0.16 - that was causing the camera to point to the wrong place
             this.desiredTargetX = focusPos.x;
             this.desiredTargetY = focusPos.y;
           }
@@ -595,6 +606,7 @@ export class TerrainSceneController {
 
     if (this.isBattleActive && !shouldBeBattle) {
       this.isBattleActive = false;
+      this.fadeTargetAlpha = 0;
       this.lastSelectedBattleUnitId = null;
       this.cameraShakeAmount = 0;
       this.battleArenaLayer.clearArenaMeshes();
@@ -604,19 +616,17 @@ export class TerrainSceneController {
       this.onBattleProjectedMarkers?.([]);
       this.onBattleTileHover?.(null);
 
+      this.restoreExplorationWorld(state.player.mapId);
       if (this.appMode !== 'editor') {
-        this.gameWorldLayer.group.visible = true;
-        this.setMap(WORLD_MAPS[state.player.mapId].terrain, {
-          showGrid: false,
-          wireframe: false,
-          textureTable: this.currentTextureTable,
-          extras: null,
-          frameCamera: false,
-        });
         this.snapCameraToGameMode();
       }
+      this.requestRender();
+      return;
     }
 
+    if (this.gameWorldLayer.group.parent !== this.scene) {
+      this.scene.add(this.gameWorldLayer.group);
+    }
     this.gameWorldLayer.syncFromGameState(
       state,
       (performance.now() - this.animStartTime) * 0.001,
@@ -710,39 +720,92 @@ export class TerrainSceneController {
     }
   }
 
+  private deactivateExplorationWorld(): void {
+    if (this.explorationUnloadedForBattle) return;
+    this.explorationUnloadedForBattle = true;
+
+    // Clear and detach exploration NPCs, interactables, props, and tall grass
+    this.gameWorldLayer.clearWorld();
+    if (this.gameWorldLayer.group.parent === this.scene) {
+      this.scene.remove(this.gameWorldLayer.group);
+    }
+
+    // Hide editor helpers / placed props
+    this.placedPropsGroup.visible = false;
+    this.brushCursor.group.visible = false;
+    this.selectionFeedback.group.visible = false;
+
+    // Unload W3X overlay and exploration terrain meshes + GPU procedural texture caches
+    if (this.overlayResult) {
+      this.scene.remove(this.overlayResult.group);
+      this.overlayResult.dispose();
+      this.overlayResult = null;
+    }
+    this.disposeMeshesOnly();
+    this.invalidateTextureCaches();
+  }
+
+  private restoreExplorationWorld(targetMapId?: MapId): void {
+    const wasUnloaded = this.explorationUnloadedForBattle;
+    this.explorationUnloadedForBattle = false;
+
+    const isEditor = this.appMode === 'editor';
+    this.placedPropsGroup.visible = isEditor;
+    this.brushCursor.group.visible = isEditor;
+    this.selectionFeedback.group.visible = isEditor;
+
+    if (this.gameWorldLayer.group.parent !== this.scene) {
+      this.scene.add(this.gameWorldLayer.group);
+    }
+
+    const mapId = targetMapId ?? this.gameStateSnapshot?.player.mapId;
+    if (!isEditor && this.gameStateSnapshot && mapId) {
+      this.gameWorldLayer.group.visible = true;
+      this.gameWorldLayer.rebuildMapEntities(mapId);
+      this.gameWorldLayer.syncFromGameState(
+        this.gameStateSnapshot,
+        (performance.now() - this.animStartTime) * 0.001,
+        false
+      );
+    }
+
+    if (wasUnloaded || !this.groundResult) {
+      if (!isEditor && mapId) {
+        void this.setMap(WORLD_MAPS[mapId].terrain, {
+          showGrid: false,
+          wireframe: false,
+          textureTable: this.currentTextureTable,
+          extras: null,
+          frameCamera: false,
+        });
+      } else {
+        void this.buildTerrainMeshes(false).then(() => {
+          this.rebuildOverlay();
+          this.requestRender();
+        });
+      }
+    }
+  }
+
   /**
-   * Enters battle mode over the current world terrain. A dark opaque dome
-   * fades in around the player's position, and the tactical grid is projected
-   * on top of the existing terrain at real terrain heights.
+   * Enters battle mode over the current world terrain heightmap. A dark dome
+   * encloses the player's position and the tactical grid is projected at
+   * real terrain heights while the exploration world and its GPU textures are unloaded.
    */
   public enterBattleMode(playerWorldX: number, playerWorldY: number): void {
     this.isBattleActive = true;
+    this.battleCenterX = playerWorldX;
+    this.battleCenterY = playerWorldY;
     this.fadeTargetAlpha = 1;
 
     if (this.battleDome && this.fadeMaterial) {
-      this.battleDome.position.set(playerWorldX, playerWorldY, 0);
+      const domeZ = sampleTerrainWorldZ(this.currentMap, playerWorldX, playerWorldY);
+      this.battleDome.position.set(playerWorldX, playerWorldY, domeZ);
       this.battleDome.visible = true;
     }
 
-    // Hide exploration terrain meshes behind the dome to save render resources.
-    // Only battle arena tiles/units should be visible during battle.
-    if (this.groundResult) {
-      for (const chunk of this.groundResult.chunks) {
-        chunk.mesh.visible = false;
-      }
-    }
-    if (this.waterResult) {
-      for (const chunk of this.waterResult.chunks) {
-        chunk.mesh.visible = false;
-      }
-    }
-    if (this.cliffResult) {
-      this.cliffResult.group.visible = false;
-    }
-
-    // Hide editor brush cursor during battle (it's an editor tool, not needed in battle)
-    this.brushCursor.group.visible = false;
-    this.selectionFeedback.group.visible = false;
+    // Completely deactivate exploration world, NPCs, props, colliders, and GPU textures
+    this.deactivateExplorationWorld();
 
     // Position the battle camera at the player location, looking down at the arena
     this.desiredTargetX = playerWorldX;
@@ -756,28 +819,17 @@ export class TerrainSceneController {
   }
 
   /**
-   * Exits battle mode. The dome fades out and the world returns to exploration.
+   * Exits battle mode. The dome fades out and the exploration world is rebuilt cleanly.
    */
   public exitBattleMode(): void {
+    const wasActive = this.isBattleActive;
+    const wasUnloaded = this.explorationUnloadedForBattle;
     this.isBattleActive = false;
     this.fadeTargetAlpha = 0;
 
-    // Restore exploration terrain meshes
-    if (this.groundResult) {
-      for (const chunk of this.groundResult.chunks) {
-        chunk.mesh.visible = true;
-      }
+    if (wasActive || wasUnloaded) {
+      this.restoreExplorationWorld();
     }
-    if (this.waterResult) {
-      for (const chunk of this.waterResult.chunks) {
-        chunk.mesh.visible = true;
-      }
-    }
-    if (this.cliffResult) {
-      this.cliffResult.group.visible = true;
-    }
-
-    this.selectionFeedback.group.visible = true;
 
     this.requestRender();
   }
@@ -1416,10 +1468,15 @@ export class TerrainSceneController {
 
   private updateHoverAtPointer(clientX: number, clientY: number): TerrainOrBattleHit | null {
     // During battle, pick tactical grid tiles instead of underlying terrain
-    const hit = this.isBattleActive
+    const hit: TerrainOrBattleHit | null = this.isBattleActive
       ? this.pickBattleTileAtClientXY(clientX, clientY)
       : this.pickTerrainFromClientXY(clientX, clientY);
     if (!hit) {
+      if (this.isBattleActive) {
+        this.battleArenaLayer.setHoveredCell(null);
+        this.onBattleTileHover?.(null);
+        this.requestRender();
+      }
       if (this.hoverVx !== null || this.hoverVy !== null) {
         this.hoverVx = null;
         this.hoverVy = null;
@@ -1434,22 +1491,28 @@ export class TerrainSceneController {
     let worldX = 0;
     let worldY = 0;
     let worldZ = 0;
+    let hitVx: number | null = null;
+    let hitVy: number | null = null;
 
-    if (this.isBattleActive && 'gx' in hit && 'gy' in hit) {
-      // Battle tile: convert grid coords to world position
+    if (this.isBattleActive && hit.gx !== undefined && hit.gy !== undefined) {
+      // Battle tile: convert grid coords to world position using battleCenterX/Y
       const { worldX: wx, worldY: wy } = tacticalCellToWorld(hit.gx, hit.gy);
       worldX = this.battleCenterX + wx;
       worldY = this.battleCenterY + wy;
       worldZ = sampleTerrainWorldZ(this.currentMap, worldX, worldY);
+      const cell = { gx: hit.gx, gy: hit.gy };
+      this.battleArenaLayer.setHoveredCell(cell);
+      this.onBattleTileHover?.(cell);
+      this.requestRender();
     } else {
-      // Terrain vertex
-      worldX = (hit as TerrainHitResult).worldX ?? 0;
-      worldY = (hit as TerrainHitResult).worldY ?? 0;
-      worldZ = (hit as TerrainHitResult).worldZ ?? 0;
+      // Editor/terrain vertex: read terrain hit coordinates directly
+      const th = hit as TerrainHitResult;
+      worldX = th.worldX ?? 0;
+      worldY = th.worldY ?? 0;
+      worldZ = th.worldZ ?? 0;
+      hitVx = th.vx ?? null;
+      hitVy = th.vy ?? null;
     }
-
-    const hitVx = (hit as TerrainHitResult).vx ?? null;
-    const hitVy = (hit as TerrainHitResult).vy ?? null;
 
     if (hitVx !== this.hoverVx || hitVy !== this.hoverVy) {
       this.hoverVx = hitVx;
@@ -1551,10 +1614,12 @@ export class TerrainSceneController {
         if (Math.abs(diff) > 0.001) {
           this.fadeAlpha += diff * Math.min(1, this.fadeSpeed * dt);
           this.fadeMaterial.opacity = this.fadeAlpha;
+          this.fadeMaterial.transparent = this.fadeAlpha < 0.99;
           this.battleDome.visible = this.fadeAlpha > 0.01;
         } else {
           this.fadeAlpha = this.fadeTargetAlpha;
           this.fadeMaterial.opacity = this.fadeAlpha;
+          this.fadeMaterial.transparent = this.fadeAlpha < 0.99;
           if (!this.isBattleActive && this.fadeAlpha <= 0.01) {
             this.battleDome.visible = false;
           }
@@ -1660,6 +1725,11 @@ export class TerrainSceneController {
         Math.abs(dYaw) > 0.05 ||
         this.cameraShakeAmount > 0.01;
       return anim || camStillSettling;
+    }
+
+    // Never run exploration collision/movement while battle is active
+    if (this.isBattleActive) {
+      return false;
     }
 
     const modalBlocking = Boolean(
@@ -1802,7 +1872,10 @@ export class TerrainSceneController {
     return null;
   }
 
-  private pickBattleTileAtClientXY(clientX: number, clientY: number): { gx: number; gy: number } | null {
+  private pickBattleTileAtClientXY(
+    clientX: number,
+    clientY: number
+  ): { gx: number; gy: number; worldX: number; worldY: number; worldZ: number } | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -1811,12 +1884,25 @@ export class TerrainSceneController {
     const hits = this.raycaster.intersectObjects(this.battleArenaLayer.getRaycastHitMeshes(), false);
     if (hits.length > 0) {
       const data = hits[0].object.userData?.battleTile as { gx: number; gy: number } | undefined;
-      if (data) return data;
+      if (data) {
+        const { worldX: wx, worldY: wy } = tacticalCellToWorld(data.gx, data.gy);
+        const worldX = this.battleCenterX + wx;
+        const worldY = this.battleCenterY + wy;
+        const worldZ = sampleTerrainWorldZ(this.currentMap, worldX, worldY);
+        return {
+          gx: data.gx,
+          gy: data.gy,
+          worldX,
+          worldY,
+          worldZ,
+        };
+      }
     }
     return null;
   }
 
   private tryClickPlayInteractable(clientX: number, clientY: number): boolean {
+    if (this.isBattleActive) return false;
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
     const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -2104,7 +2190,8 @@ export class TerrainSceneController {
       const now = performance.now();
       if (now - this.lastBattleMoveRayMs >= 45) {
         this.lastBattleMoveRayMs = now;
-        const cell = this.pickBattleTileAtClientXY(e.clientX, e.clientY);
+        const hitCell = this.pickBattleTileAtClientXY(e.clientX, e.clientY);
+        const cell = hitCell ? { gx: hitCell.gx, gy: hitCell.gy } : null;
         this.battleArenaLayer.setHoveredCell(cell);
         this.onBattleTileHover?.(cell);
         this.requestRender();
@@ -2374,6 +2461,16 @@ export class TerrainSceneController {
     this.disposeMeshesOnly();
     this.invalidateTextureCaches();
     this.brushCursor.dispose();
+
+    if (this.battleDome) {
+      this.scene.remove(this.battleDome);
+      this.battleDome.geometry.dispose();
+      this.battleDome = null;
+    }
+    if (this.fadeMaterial) {
+      this.fadeMaterial.dispose();
+      this.fadeMaterial = null;
+    }
 
     this.renderer.dispose();
     if (dom.parentNode) {

@@ -58,6 +58,95 @@ function createContactShadowTex(): THREE.CanvasTexture {
   return tex;
 }
 
+function createProceduralArenaTexture(kind: 'turf' | 'stone' | 'high'): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  if (kind === 'turf') {
+    ctx.fillStyle = '#2d5a34';
+    ctx.fillRect(0, 0, size, size);
+    for (let i = 0; i < 900; i++) {
+      const x = (i * 73) % size;
+      const y = (i * 139) % size;
+      ctx.fillStyle = i % 3 === 0 ? '#3a7042' : i % 2 === 0 ? '#234a2a' : '#4a8552';
+      ctx.fillRect(x, y, 3, 7);
+    }
+  } else if (kind === 'stone') {
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(0, 0, size, size);
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 4;
+    for (let y = 0; y < size; y += 64) {
+      for (let x = 0; x < size; x += 64) {
+        const shift = (y / 64) % 2 === 0 ? 0 : 32;
+        ctx.fillStyle = ((x + y) / 64) % 2 === 0 ? '#526277' : '#435166';
+        ctx.fillRect((x + shift) % size, y, 62, 62);
+        ctx.strokeRect((x + shift) % size, y, 62, 62);
+      }
+    }
+  } else {
+    ctx.fillStyle = '#8b6e45';
+    ctx.fillRect(0, 0, size, size);
+    ctx.strokeStyle = '#d4a359';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(10, 10, size - 20, size - 20);
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.42)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(24, 24, size - 48, size - 48);
+    for (let i = 0; i < 420; i++) {
+      const x = (i * 97) % size;
+      const y = (i * 53) % size;
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.09)';
+      ctx.fillRect(x, y, 4, 4);
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+function buildRockClusterObstacle(): THREE.Group {
+  const g = new THREE.Group();
+  const rockMat = new THREE.MeshStandardMaterial({
+    color: '#334155',
+    roughness: 0.88,
+    metalness: 0.08,
+  });
+  const crystalMat = new THREE.MeshStandardMaterial({
+    color: '#38bdf8',
+    emissive: '#0284c7',
+    emissiveIntensity: 0.35,
+    roughness: 0.28,
+    metalness: 0.25,
+  });
+
+  const mainRock = new THREE.Mesh(new THREE.DodecahedronGeometry(34, 0), rockMat);
+  mainRock.scale.set(1.1, 0.95, 1.2);
+  mainRock.position.set(0, 0, 24);
+
+  const sideRockA = new THREE.Mesh(new THREE.DodecahedronGeometry(20, 0), rockMat);
+  sideRockA.position.set(-22, 16, 14);
+  sideRockA.rotation.set(0.4, 0.2, 0.6);
+
+  const sideRockB = new THREE.Mesh(new THREE.DodecahedronGeometry(18, 0), rockMat);
+  sideRockB.position.set(22, -14, 12);
+  sideRockB.rotation.set(-0.3, 0.5, 0.2);
+
+  const shard = new THREE.Mesh(new THREE.ConeGeometry(10, 44, 5), crystalMat);
+  shard.rotation.x = Math.PI / 2;
+  shard.rotation.z = 0.25;
+  shard.position.set(6, 10, 44);
+
+  g.add(mainRock, sideRockA, sideRockB, shard);
+  return g;
+}
+
 function facingToYaw(facing: FacingDir): number {
   switch (facing) {
     case 'N':
@@ -610,9 +699,13 @@ export class BattleArenaLayer {
   private readonly impactRingGeo: THREE.RingGeometry;
 
   private readonly shadowTex: THREE.CanvasTexture;
+  private readonly arenaTurfTex: THREE.CanvasTexture;
+  private readonly arenaStoneTex: THREE.CanvasTexture;
+  private readonly arenaHighGroundTex: THREE.CanvasTexture;
   private tileVisuals: TileVisualRecord[] = [];
   private grassMesh: THREE.InstancedMesh | null = null;
   private propDisposables: Array<{ dispose: () => void }> = [];
+  private arenaDisposables: Array<{ dispose: () => void }> = [];
   private impactRings: ImpactRingFx[] = [];
   private pendingCameraShake = 0;
 
@@ -628,6 +721,9 @@ export class BattleArenaLayer {
 
   constructor(private readonly modelRegistry: ModelSlotRegistry) {
     this.shadowTex = createContactShadowTex();
+    this.arenaTurfTex = createProceduralArenaTexture('turf');
+    this.arenaStoneTex = createProceduralArenaTexture('stone');
+    this.arenaHighGroundTex = createProceduralArenaTexture('high');
     this.impactRingGeo = new THREE.RingGeometry(18, 28, 28);
 
     this.selectionRing = new THREE.Mesh(
@@ -677,10 +773,18 @@ export class BattleArenaLayer {
     return val;
   }
 
+  private getTileSurfaceZ(gx: number, gy: number, wx: number, wy: number): number {
+    if (!this.activeTerrain) return 0;
+    const baseZ = sampleTerrainWorldZ(this.activeTerrain, wx, wy);
+    const battle = this.lastBattleRef;
+    if (!battle) return baseZ;
+    const tile = battle.tiles[gy * battle.gridWidth + gx];
+    return baseZ + (tile?.kind === 'high_ground' ? 22 : 0);
+  }
+
   /**
-   * Setup battle on the existing world terrain instead of a separate arena map.
-   * Tiles are projected using tacticalCellToWorld shifted to the player's world position.
-   * Units rest at real terrain height via sampleTerrainWorldZ.
+   * Setup battle on the existing world terrain heightmap with full 3D tile plinths,
+   * natural dais platform, tall grass tufts, obstacle clusters, and perimeter trees.
    */
   public setupBattleOnWorld(
     map: TerrainMapData,
@@ -698,10 +802,62 @@ export class BattleArenaLayer {
     const centerX = playerWorldX;
     const centerY = playerWorldY;
 
-    // 1. Build 7x7 interactive 3D ground tiles & highlight planes on top of existing terrain
+    let minGridZ = Infinity;
+    for (const tile of battle.tiles) {
+      const { worldX, worldY } = tacticalCellToWorld(tile.x, tile.y);
+      const tz = sampleTerrainWorldZ(map, centerX + worldX, centerY + worldY);
+      if (tz < minGridZ) minGridZ = tz;
+    }
+    if (!Number.isFinite(minGridZ)) {
+      minGridZ = sampleTerrainWorldZ(map, centerX, centerY);
+    }
+
+    // 0. Grounded outer arena meadow & stepped stone dais inside the battle dome
+    const outerEarthGeo = new THREE.CircleGeometry(2950, 36);
+    const outerEarthMat = new THREE.MeshStandardMaterial({
+      color: '#1b2620',
+      roughness: 0.96,
+      metalness: 0.02,
+    });
+    const outerEarth = new THREE.Mesh(outerEarthGeo, outerEarthMat);
+    outerEarth.position.set(centerX, centerY, minGridZ - 28);
+
+    const daisGeo = new THREE.CylinderGeometry(640, 690, 26, 8);
+    daisGeo.rotateX(Math.PI / 2);
+    const daisMat = new THREE.MeshStandardMaterial({
+      map: this.arenaStoneTex,
+      color: '#64748b',
+      roughness: 0.82,
+      metalness: 0.08,
+    });
+    const daisMesh = new THREE.Mesh(daisGeo, daisMat);
+    daisMesh.position.set(centerX, centerY, minGridZ - 16);
+
+    const trimRingGeo = new THREE.RingGeometry(575, 625, 8);
+    const trimRingMat = new THREE.MeshStandardMaterial({
+      color: '#d97706',
+      roughness: 0.45,
+      metalness: 0.45,
+    });
+    const trimRing = new THREE.Mesh(trimRingGeo, trimRingMat);
+    trimRing.position.set(centerX, centerY, minGridZ - 2);
+
+    this.tilesGroup.add(outerEarth, daisMesh, trimRing);
+    this.arenaDisposables.push(
+      outerEarthGeo,
+      outerEarthMat,
+      daisGeo,
+      daisMat,
+      trimRingGeo,
+      trimRingMat
+    );
+
+    // 1. Build 7x7 3D ground plinths, interactive hit planes, highlights & borders
     const half = BATTLE_CELL_SIZE * 0.48;
     const hitGeo = new THREE.PlaneGeometry(BATTLE_CELL_SIZE * 0.96, BATTLE_CELL_SIZE * 0.96);
     const hlGeo = new THREE.PlaneGeometry(BATTLE_CELL_SIZE * 0.88, BATTLE_CELL_SIZE * 0.88);
+    const stdSlabGeo = new THREE.BoxGeometry(BATTLE_CELL_SIZE * 0.95, BATTLE_CELL_SIZE * 0.95, 18);
+    const highSlabGeo = new THREE.BoxGeometry(BATTLE_CELL_SIZE * 0.95, BATTLE_CELL_SIZE * 0.95, 40);
     const borderPoints = [
       new THREE.Vector3(-half, -half, 0),
       new THREE.Vector3(half, -half, 0),
@@ -710,12 +866,82 @@ export class BattleArenaLayer {
     ];
     const borderGeo = new THREE.BufferGeometry().setFromPoints(borderPoints);
 
+    const plainMat = new THREE.MeshStandardMaterial({
+      map: this.arenaTurfTex,
+      color: '#86efac',
+      roughness: 0.88,
+      metalness: 0.02,
+    });
+    const grassTileMat = new THREE.MeshStandardMaterial({
+      map: this.arenaTurfTex,
+      color: '#4ade80',
+      roughness: 0.9,
+      metalness: 0.02,
+    });
+    const stoneTileMat = new THREE.MeshStandardMaterial({
+      map: this.arenaStoneTex,
+      color: '#cbd5e1',
+      roughness: 0.72,
+      metalness: 0.1,
+    });
+    const highGroundMat = new THREE.MeshStandardMaterial({
+      map: this.arenaHighGroundTex,
+      color: '#fde68a',
+      roughness: 0.56,
+      metalness: 0.16,
+    });
+    const obstacleMat = new THREE.MeshStandardMaterial({
+      map: this.arenaStoneTex,
+      color: '#334155',
+      roughness: 0.85,
+      metalness: 0.12,
+    });
+
+    this.arenaDisposables.push(
+      hitGeo,
+      hlGeo,
+      stdSlabGeo,
+      highSlabGeo,
+      borderGeo,
+      plainMat,
+      grassTileMat,
+      stoneTileMat,
+      highGroundMat,
+      obstacleMat
+    );
+
+    const grassTileCenters: Array<{ wx: number; wy: number; wz: number }> = [];
+
     for (const tile of battle.tiles) {
       const { worldX, worldY } = tacticalCellToWorld(tile.x, tile.y);
-      // Shift to player position
       const wx = centerX + worldX;
       const wy = centerY + worldY;
-      const z = sampleTerrainWorldZ(map, wx, wy);
+      const baseZ = sampleTerrainWorldZ(map, wx, wy);
+      const isHigh = tile.kind === 'high_ground';
+      const topZ = baseZ + (isHigh ? 22 : 0);
+
+      const slabMat =
+        tile.kind === 'high_ground'
+          ? highGroundMat
+          : tile.kind === 'stone'
+            ? stoneTileMat
+            : tile.kind === 'grass'
+              ? grassTileMat
+              : tile.kind === 'obstacle'
+                ? obstacleMat
+                : plainMat;
+      const slabMesh = new THREE.Mesh(isHigh ? highSlabGeo : stdSlabGeo, slabMat);
+      slabMesh.position.set(wx, wy, topZ - (isHigh ? 20 : 9));
+      this.tilesGroup.add(slabMesh);
+
+      if (tile.kind === 'grass') {
+        grassTileCenters.push({ wx, wy, wz: topZ });
+      } else if (tile.kind === 'obstacle') {
+        const rockCluster = buildRockClusterObstacle();
+        rockCluster.position.set(wx, wy, topZ);
+        this.propsGroup.add(rockCluster);
+        this.propDisposables.push({ dispose: () => disposeObject3DResources(rockCluster) });
+      }
 
       const hitMat = new THREE.MeshBasicMaterial({
         transparent: true,
@@ -723,7 +949,7 @@ export class BattleArenaLayer {
         depthWrite: false,
       });
       const hitMesh = new THREE.Mesh(hitGeo, hitMat);
-      hitMesh.position.set(wx, wy, z + 5);
+      hitMesh.position.set(wx, wy, topZ + 5);
       hitMesh.userData.battleTile = { gx: tile.x, gy: tile.y };
 
       const highlightMat = new THREE.MeshBasicMaterial({
@@ -736,17 +962,18 @@ export class BattleArenaLayer {
         polygonOffsetUnits: -2,
       });
       const highlightMesh = new THREE.Mesh(hlGeo, highlightMat);
-      highlightMesh.position.set(wx, wy, z + 3.8);
+      highlightMesh.position.set(wx, wy, topZ + 2.5);
       highlightMesh.visible = false;
 
       const borderMat = new THREE.LineBasicMaterial({
-        color: tile.kind === 'high_ground' ? '#fbbf24' : '#94a3b8',
+        color: isHigh ? '#fbbf24' : '#94a3b8',
         transparent: true,
-        opacity: tile.kind === 'obstacle' ? 0.6 : 0.9,
+        opacity: tile.kind === 'obstacle' ? 0.45 : 0.72,
       });
       const borderLine = new THREE.LineLoop(borderGeo, borderMat);
-      borderLine.position.set(wx, wy, z + 3.2);
+      borderLine.position.set(wx, wy, topZ + 1.8);
 
+      this.arenaDisposables.push(hitMat, highlightMat, borderMat);
       this.tilesGroup.add(hitMesh, highlightMesh, borderLine);
       this.tileVisuals.push({
         gx: tile.x,
@@ -757,6 +984,71 @@ export class BattleArenaLayer {
         borderLine,
         borderMat,
       });
+    }
+
+    // 2. Build 3D tall grass tufts around grass tiles
+    if (grassTileCenters.length > 0) {
+      const bladeGeo = new THREE.ConeGeometry(11, 32, 4);
+      bladeGeo.rotateX(Math.PI / 2);
+      bladeGeo.translate(0, 0, 15);
+      const bladeMat = new THREE.MeshStandardMaterial({
+        color: '#22c55e',
+        roughness: 0.65,
+        metalness: 0.02,
+      });
+      const offsets = [
+        [-42, -42],
+        [0, -45],
+        [42, -42],
+        [-45, 0],
+        [45, 0],
+        [-42, 42],
+        [0, 45],
+        [42, 42],
+      ];
+      const inst = new THREE.InstancedMesh(
+        bladeGeo,
+        bladeMat,
+        grassTileCenters.length * offsets.length
+      );
+      let idx = 0;
+      for (const gt of grassTileCenters) {
+        for (const [ox, oy] of offsets) {
+          const px = gt.wx + ox;
+          const py = gt.wy + oy;
+          _dummy.position.set(px, py, gt.wz);
+          _dummy.rotation.set(0, 0, (px + py) * 0.04);
+          _dummy.scale.setScalar(0.8 + Math.abs(Math.sin(px * 0.09)) * 0.35);
+          _dummy.updateMatrix();
+          inst.setMatrixAt(idx, _dummy.matrix);
+          _grassColor.setRGB(0.16, 0.7 + (idx % 3) * 0.08, 0.28);
+          inst.setColorAt(idx, _grassColor);
+          idx++;
+        }
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      inst.computeBoundingSphere();
+      this.grassMesh = inst;
+      this.grassGroup.add(inst);
+    }
+
+    // 3. Natural perimeter barriers (trees & boulders framing the arena inside the dome)
+    const propKinds = ['pine_tree', 'oak_tree', 'rock_cluster'] as const;
+    for (let i = 0; i < 12; i++) {
+      const angle = (i / 12) * Math.PI * 2 + 0.22;
+      const radius = 735 + (i % 3) * 65;
+      const px = centerX + Math.cos(angle) * radius;
+      const py = centerY + Math.sin(angle) * radius;
+      const pz = minGridZ - 26;
+      const kind = propKinds[i % propKinds.length];
+      const propObj = createProceduralPropMesh(kind);
+      const scale = kind === 'rock_cluster' ? 1.15 : 1.05 + (i % 3) * 0.15;
+      propObj.position.set(px, py, pz);
+      propObj.rotation.set(0, 0, angle + i * 0.7);
+      propObj.scale.setScalar(scale);
+      this.propsGroup.add(propObj);
+      this.propDisposables.push({ dispose: () => disposeObject3DResources(propObj) });
     }
 
     this.syncBattleState(battle);
@@ -808,8 +1100,10 @@ export class BattleArenaLayer {
       return;
     }
     const { worldX, worldY } = tacticalCellToWorld(cell.gx, cell.gy);
-    const z = sampleTerrainWorldZ(this.activeTerrain, worldX, worldY);
-    this.hoverRing.position.set(worldX, worldY, z + 6);
+    const wx = this.battleCenterX + worldX;
+    const wy = this.battleCenterY + worldY;
+    const z = this.getTileSurfaceZ(cell.gx, cell.gy, wx, wy);
+    this.hoverRing.position.set(wx, wy, z + 6);
     this.hoverRing.visible = true;
   }
 
@@ -1054,7 +1348,7 @@ export class BattleArenaLayer {
       const { worldX, worldY } = tacticalCellToWorld(u.x, u.y);
       const wx = this.battleCenterX + worldX;
       const wy = this.battleCenterY + worldY;
-      const worldZ = sampleTerrainWorldZ(this.activeTerrain, wx, wy);
+      const worldZ = this.getTileSurfaceZ(u.x, u.y, wx, wy);
       const yaw = facingToYaw(u.facing);
 
       let rec = this.unitActors.get(u.unitId);
@@ -1064,7 +1358,7 @@ export class BattleArenaLayer {
           : buildCreature3DModel(u.speciesId ?? 'pyrokit', this.shadowTex);
         const chevron = buildFacingChevronMesh(u.team);
         model.root.add(chevron);
-        model.root.position.set(worldX, worldY, worldZ);
+        model.root.position.set(wx, wy, worldZ);
         model.bodyPivot.rotation.z = yaw;
         chevron.rotation.z = yaw;
 
@@ -1098,7 +1392,7 @@ export class BattleArenaLayer {
         };
         this.unitActors.set(u.unitId, rec);
         if (battle.turnCount >= 1 && !u.isRuler && this.unitActors.size > 2) {
-          this.spawnImpactRing(worldX, worldY, worldZ, '#fbbf24');
+          this.spawnImpactRing(wx, wy, worldZ, '#fbbf24');
         }
       } else {
         const hpDelta = u.hp - rec.lastHp;
@@ -1108,12 +1402,12 @@ export class BattleArenaLayer {
           rec.hpDeltaSeq += 1;
           rec.hpDeltaTimer = 1.05;
           this.pendingCameraShake = Math.min(1, this.pendingCameraShake + 0.75);
-          this.spawnImpactRing(worldX, worldY, worldZ, '#f43f5e');
+          this.spawnImpactRing(wx, wy, worldZ, '#f43f5e');
         } else if (hpDelta > 0) {
           rec.lastHpDelta = hpDelta;
           rec.hpDeltaSeq += 1;
           rec.hpDeltaTimer = 1.05;
-          this.spawnImpactRing(worldX, worldY, worldZ, '#10b981');
+          this.spawnImpactRing(wx, wy, worldZ, '#10b981');
         }
 
         const movedTile = u.x !== rec.lastGridX || u.y !== rec.lastGridY;
@@ -1149,7 +1443,7 @@ export class BattleArenaLayer {
       const { worldX, worldY } = tacticalCellToWorld(orb.x, orb.y);
       const wx = this.battleCenterX + worldX;
       const wy = this.battleCenterY + worldY;
-      const worldZ = sampleTerrainWorldZ(this.activeTerrain, wx, wy);
+      const worldZ = this.getTileSurfaceZ(orb.x, orb.y, wx, wy);
       if (!this.orbActors.has(orb.orbId)) {
         const built = buildSummoningOrbMesh(orb.team, this.shadowTex);
         built.root.position.set(wx, wy, worldZ);
@@ -1178,8 +1472,10 @@ export class BattleArenaLayer {
     // 4. Selection Ring
     if (selectedUnit) {
       const { worldX, worldY } = tacticalCellToWorld(selectedUnit.x, selectedUnit.y);
-      const z = sampleTerrainWorldZ(this.activeTerrain, worldX, worldY);
-      this.selectionRing.position.set(worldX, worldY, z + 5.2);
+      const wx = this.battleCenterX + worldX;
+      const wy = this.battleCenterY + worldY;
+      const z = this.getTileSurfaceZ(selectedUnit.x, selectedUnit.y, wx, wy);
+      this.selectionRing.position.set(wx, wy, z + 5.2);
       this.selectionRing.visible = true;
     } else {
       this.selectionRing.visible = false;
@@ -1404,14 +1700,12 @@ export class BattleArenaLayer {
     this.orbActors.clear();
 
     while (this.tilesGroup.children.length > 0) {
-      const ch = this.tilesGroup.children[0];
-      this.tilesGroup.remove(ch);
-      if (ch instanceof THREE.Mesh || ch instanceof THREE.LineLoop) {
-        ch.geometry.dispose();
-        if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
-        else ch.material.dispose();
-      }
+      this.tilesGroup.remove(this.tilesGroup.children[0]);
     }
+    for (const d of this.arenaDisposables) {
+      d.dispose();
+    }
+    this.arenaDisposables = [];
     this.tileVisuals = [];
 
     while (this.propsGroup.children.length > 0) {
@@ -1441,5 +1735,8 @@ export class BattleArenaLayer {
     this.hoverRing.geometry.dispose();
     (this.hoverRing.material as THREE.Material).dispose();
     this.shadowTex.dispose();
+    this.arenaTurfTex.dispose();
+    this.arenaStoneTex.dispose();
+    this.arenaHighGroundTex.dispose();
   }
 }

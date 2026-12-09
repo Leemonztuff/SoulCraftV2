@@ -24,8 +24,11 @@ import {
   RotateCcw,
   Route,
   Upload,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
+import { sfx } from './audio/sfx';
 import { PotionIcon, SeedIcon, SolutionIcon, TitleEmblem } from './components/CreatureArt';
 import { DialogueBox } from './components/DialogueBox';
 import { GameMenuModal, MenuTab } from './components/GameMenuModal';
@@ -363,6 +366,14 @@ export default function App() {
     id: number;
     kind: 'battle' | 'warp';
   } | null>(null);
+  const [sfxMuted, setSfxMuted] = useState<boolean>(() => sfx.isMuted());
+  const toggleSfxMute = useCallback(() => {
+    const next = !sfx.isMuted();
+    sfx.setMuted(next);
+    setSfxMuted(next);
+    if (!next) sfx.playUiClick();
+  }, []);
+  const lastGrassStepSfxMsRef = useRef(0);
   const transitionTimerRef = useRef<number | null>(null);
   const transitionSeqRef = useRef(0);
 
@@ -483,10 +494,35 @@ export default function App() {
     if (prevInBattle !== nextInBattle && appModeRef.current === 'playing') {
       triggerScreenTransition('battle');
       if (nextInBattle) {
+        sfx.playBattleStart();
         const p = next.player;
         void controllerRef.current?.enterBattleMode(p.worldX, p.worldY);
       } else {
         void controllerRef.current?.exitBattleMode();
+      }
+    } else if (prev.battle && next.battle) {
+      if (prev.battle.phase !== 'victory' && next.battle.phase === 'victory') {
+        sfx.playBattleVictory();
+      } else if (prev.battle.phase !== 'defeat' && next.battle.phase === 'defeat') {
+        sfx.playBattleDefeat();
+      } else {
+        const prevTotalHp = prev.battle.units.reduce((sum, u) => sum + Math.max(0, u.hp), 0);
+        const nextTotalHp = next.battle.units.reduce((sum, u) => sum + Math.max(0, u.hp), 0);
+        const prevOrbs = prev.battle.orbs.length + prev.battle.units.length;
+        const nextOrbs = next.battle.orbs.length + next.battle.units.length;
+        if (nextTotalHp < prevTotalHp) {
+          sfx.playAttackHit(prevTotalHp - nextTotalHp >= 14);
+        } else if (nextTotalHp > prevTotalHp) {
+          sfx.playHeal();
+        } else if (nextOrbs > prevOrbs) {
+          sfx.playSummonOrb();
+        } else {
+          const unitMoved = next.battle.units.some((nu) => {
+            const pu = prev.battle?.units.find((u) => u.unitId === nu.unitId);
+            return pu && (pu.x !== nu.x || pu.y !== nu.y);
+          });
+          if (unitMoved) sfx.playMoveStep();
+        }
       }
     } else if (prevMapId !== next.player.mapId && appModeRef.current !== 'editor') {
       triggerScreenTransition('warp');
@@ -707,6 +743,14 @@ export default function App() {
           next.questStage !== prev.questStage ||
           nextNearestId !== nearbyTargetIdRef.current;
 
+        if (next.grassStepAccumulator > prev.grassStepAccumulator) {
+          const nowMs = performance.now();
+          if (nowMs - lastGrassStepSfxMsRef.current > 260) {
+            lastGrassStepSfxMsRef.current = nowMs;
+            sfx.playStepGrass();
+          }
+        }
+
         if (discreteChange) {
           nearbyTargetIdRef.current = nextNearestId;
           setNearbyTarget(nextNearest);
@@ -714,6 +758,12 @@ export default function App() {
 
           if (Boolean(next.battle) !== Boolean(prev.battle)) {
             triggerScreenTransition('battle');
+            if (next.battle) {
+              sfx.playBattleStart();
+              void controllerRef.current?.enterBattleMode(next.player.worldX, next.player.worldY);
+            } else {
+              void controllerRef.current?.exitBattleMode();
+            }
           } else if (next.player.mapId !== prev.player.mapId) {
             triggerScreenTransition('warp');
           }
@@ -1318,6 +1368,20 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={toggleSfxMute}
+                  aria-label={sfxMuted ? 'Activar sonido' : 'Silenciar sonido'}
+                  title={sfxMuted ? 'Activar sonido' : 'Silenciar sonido'}
+                  className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center justify-center transition"
+                >
+                  {sfxMuted ? (
+                    <VolumeX className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-emerald-400" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => switchAppMode('editor')}
                   aria-label="Abrir Editor de Mapas"
                   title="Editor de Mapas"
@@ -1415,7 +1479,10 @@ export default function App() {
           {/* 3-Starter Selection Modal */}
           <StarterSelectionModal
             open={gameState.starterModalOpen}
-            onSelect={(speciesId) => commitGameState(chooseStarter(gameStateRef.current, speciesId))}
+            onSelect={(speciesId) => {
+              sfx.playIncubate();
+              commitGameState(chooseStarter(gameStateRef.current, speciesId));
+            }}
             onClose={() =>
               commitGameState({ ...gameStateRef.current, starterModalOpen: false })
             }
@@ -1433,6 +1500,7 @@ export default function App() {
               if (res.error) {
                 commitGameState({ ...gameStateRef.current, toastMessage: res.error });
               } else {
+                sfx.playIncubate();
                 commitGameState(res.nextState);
               }
             }}
@@ -1441,6 +1509,7 @@ export default function App() {
               if (res.error) {
                 commitGameState({ ...gameStateRef.current, toastMessage: res.error });
               } else {
+                sfx.playIncubate();
                 commitGameState(res.nextState);
               }
             }}

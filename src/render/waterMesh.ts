@@ -101,6 +101,64 @@ function createWaterMaterial(
   });
 }
 
+function applyWaterInstancedBounds(
+  mesh: THREE.InstancedMesh,
+  map: TerrainMapData,
+  tileCoords: Float32Array,
+  waterCornerHeights: Float32Array,
+  tileCount: number
+): void {
+  if (tileCount <= 0) {
+    mesh.boundingBox = new THREE.Box3();
+    mesh.boundingSphere = new THREE.Sphere();
+    mesh.frustumCulled = true;
+    return;
+  }
+
+  let minTx = Infinity;
+  let maxTx = -Infinity;
+  let minTy = Infinity;
+  let maxTy = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  for (let i = 0; i < tileCount; i++) {
+    const tx = tileCoords[i * 2];
+    const ty = tileCoords[i * 2 + 1];
+    if (tx < minTx) minTx = tx;
+    if (tx > maxTx) maxTx = tx;
+    if (ty < minTy) minTy = ty;
+    if (ty > maxTy) maxTy = ty;
+
+    const z0 = waterCornerHeights[i * 4];
+    const z1 = waterCornerHeights[i * 4 + 1];
+    const z2 = waterCornerHeights[i * 4 + 2];
+    const z3 = waterCornerHeights[i * 4 + 3];
+    if (z0 < minZ) minZ = z0;
+    if (z1 < minZ) minZ = z1;
+    if (z2 < minZ) minZ = z2;
+    if (z3 < minZ) minZ = z3;
+    if (z0 > maxZ) maxZ = z0;
+    if (z1 > maxZ) maxZ = z1;
+    if (z2 > maxZ) maxZ = z2;
+    if (z3 > maxZ) maxZ = z3;
+  }
+
+  const minX = map.offsetX + minTx * TILE_SIZE;
+  const maxX = map.offsetX + (maxTx + 1) * TILE_SIZE;
+  const minY = map.offsetY + minTy * TILE_SIZE;
+  const maxY = map.offsetY + (maxTy + 1) * TILE_SIZE;
+
+  // Water vertex shader adds wave displacement up to ±2.2 units
+  mesh.boundingBox = new THREE.Box3(
+    new THREE.Vector3(minX, minY, minZ - 4),
+    new THREE.Vector3(maxX, maxY, maxZ + 4)
+  );
+  mesh.boundingSphere = new THREE.Sphere();
+  mesh.boundingBox.getBoundingSphere(mesh.boundingSphere);
+  mesh.frustumCulled = true;
+}
+
 export function createInstancedWaterMesh(
   map: TerrainMapData,
   options?: { showGrid?: boolean; wireframe?: boolean }
@@ -142,7 +200,7 @@ export function createInstancedWaterMesh(
   const mesh = new THREE.InstancedMesh(geometry, material, Math.max(1, batch.tileCount));
   mesh.count = batch.tileCount;
   mesh.visible = batch.tileCount > 0;
-  mesh.frustumCulled = false;
+  applyWaterInstancedBounds(mesh, map, tileCoords, waterCorners, batch.tileCount);
   mesh.renderOrder = 2;
 
   const identity = new THREE.Matrix4();
@@ -166,7 +224,8 @@ export function createInstancedWaterMesh(
 
 /**
  * Creates water terrain split into chunks for frustum culling.
- * Each chunk is a separate InstancedMesh positioned at its world offset.
+ * Each chunk is a separate InstancedMesh with world-space bounding volume
+ * matching the vertex shader transform (uMapOffset + aTileCoord * TILE_SIZE).
  */
 export function createInstancedWaterMeshChunked(
   map: TerrainMapData,
@@ -213,15 +272,19 @@ export function createInstancedWaterMeshChunked(
       );
 
       // Position the chunk mesh at origin; shader uses uMapOffset + aTileCoord * TILE_SIZE
-      // for world position, so no per-chunk translation is needed here.
+      // for world position. Assign explicit chunk bounds so frustum culling is accurate.
       const mesh = new THREE.InstancedMesh(chunkGeo, material, Math.max(1, batch.tileCount));
       mesh.count = batch.tileCount;
-      // Disable frustum culling for battle chunks: they are small (max 49 tiles) and
-      // without a boundingSphere defined, Three.js cannot cull correctly and drops tiles.
-      mesh.frustumCulled = false;
       mesh.renderOrder = 2;
       mesh.position.set(0, 0, 0);
       mesh.updateMatrixWorld();
+      applyWaterInstancedBounds(
+        mesh,
+        map,
+        batch.tileCoords,
+        batch.waterCornerHeights,
+        batch.tileCount
+      );
 
       const identity = new THREE.Matrix4();
       for (let i = 0; i < batch.tileCount; i++) {
@@ -254,7 +317,6 @@ export function createInstancedWaterMeshChunked(
       material.dispose();
       for (const chunk of chunks) {
         chunk.mesh.geometry.dispose();
-        (chunk.mesh.material as THREE.Material).dispose();
       }
     },
   };
