@@ -356,18 +356,22 @@ export class TerrainSceneController {
     this.battleArenaLayer = new BattleArenaLayer(this.modelRegistry);
     this.scene.add(this.battleArenaLayer.group);
 
-    // Battle dome: dark opaque hemisphere that hides the world during battle
+    // Battle dome: darkened hemisphere around the battle area.
+    // Small enough to only enclose the tactical grid (~25x25 tiles),
+    // semi-transparent so the terrain underneath stays visible.
     this.fadeMaterial = new THREE.MeshBasicMaterial({
-      color: '#05070a',
+      color: '#1a2533',
       transparent: true,
       opacity: 0,
       depthWrite: false,
       depthTest: false,
       side: THREE.BackSide, // render from inside so the player is enclosed
     });
-    const domeGeo = new THREE.SphereGeometry(4200, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2);
+    // Radius ~2000 covers the 25x25 tactical grid centered on the player
+    // (diagonal from center to corner ≈ 2263 units).
+    const domeGeo = new THREE.SphereGeometry(2000, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2);
     this.battleDome = new THREE.Mesh(domeGeo, this.fadeMaterial);
-    this.battleDome.position.set(0, 0, 2100); // dome base at ground level, top above
+    this.battleDome.position.set(0, 0, 0); // centered on player at ground level
     this.battleDome.visible = false;
     this.scene.add(this.battleDome);
 
@@ -686,7 +690,7 @@ export class TerrainSceneController {
    */
   public enterBattleMode(playerWorldX: number, playerWorldY: number): void {
     this.isBattleActive = true;
-    this.fadeTargetAlpha = 1;
+    this.fadeTargetAlpha = 0.45;
 
     if (this.battleDome && this.fadeMaterial) {
       this.battleDome.position.set(playerWorldX, playerWorldY, 0);

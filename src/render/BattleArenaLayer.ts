@@ -735,7 +735,7 @@ export class BattleArenaLayer {
       const borderMat = new THREE.LineBasicMaterial({
         color: tile.kind === 'high_ground' ? '#fbbf24' : '#94a3b8',
         transparent: true,
-        opacity: tile.kind === 'obstacle' ? 0.12 : 0.35,
+        opacity: tile.kind === 'obstacle' ? 0.6 : 0.9,
       });
       const borderLine = new THREE.LineLoop(borderGeo, borderMat);
       borderLine.position.set(wx, wy, z + 3.2);
@@ -932,7 +932,7 @@ export class BattleArenaLayer {
       const borderMat = new THREE.LineBasicMaterial({
         color: tile.kind === 'high_ground' ? '#fbbf24' : '#94a3b8',
         transparent: true,
-        opacity: tile.kind === 'obstacle' ? 0.12 : 0.35,
+        opacity: tile.kind === 'obstacle' ? 0.6 : 0.9,
       });
       const borderLine = new THREE.LineLoop(borderGeo, borderMat);
       borderLine.position.set(worldX, worldY, z + 3.2);
