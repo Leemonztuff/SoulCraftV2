@@ -13,7 +13,7 @@ import {
 } from '../editor/brush';
 import { createProceduralPropMesh, loadCustom3DModelFile } from '../editor/modelLoader';
 import { importModZipArchive } from '../editor/zipModImporter';
-import { raycastTerrainMap } from '../editor/raycast';
+import { raycastTerrainMap, TerrainHitResult } from '../editor/raycast';
 import {
   BrushStrokeContext,
   EditorBrushSettings,
@@ -42,6 +42,7 @@ import {
 import { GameWorldLayer } from './GameWorldLayer';
 import { BattleArenaLayer, ProjectedBattleUnit } from './BattleArenaLayer';
 import { WORLD_MAPS, isWorldPositionWalkable, sampleTerrainWorldZ } from '../game/maps';
+import { tacticalCellToWorld } from '../game/battleArenaMap';
 import { AppScreenMode, GameState, MapId, MapPropPlacement } from '../game/types';
 
 export interface TerrainSceneStats {
@@ -115,6 +116,21 @@ interface PlacedObjectRecord {
 
 const MIN_PLACED_SCALE = 0.15;
 const MAX_PLACED_SCALE = 5.0;
+
+/**
+ * Unified hit result for both terrain (editor) and battle tile picking.
+ * During battle, only gx/gy/worldX/worldY/worldZ are populated.
+ * During editor, vx/vy/worldX/worldY/worldZ are populated.
+ */
+interface TerrainOrBattleHit {
+  vx?: number;
+  vy?: number;
+  gx?: number;
+  gy?: number;
+  worldX?: number;
+  worldY?: number;
+  worldZ?: number;
+}
 
 export class TerrainSceneController {
   private readonly container: HTMLElement;
@@ -566,8 +582,10 @@ export class TerrainSceneController {
           this.lastSelectedBattleUnitId = state.battle.selectedUnitId;
           const focusPos = this.battleArenaLayer.getSelectedUnitWorldPos();
           if (focusPos) {
-            this.desiredTargetX = focusPos.x * 0.16;
-            this.desiredTargetY = -20 + focusPos.y * 0.16;
+            // focusPos is already in absolute world coordinates (includes battleCenterX/Y)
+            // Do NOT scale by 0.16 - that was causing the camera to point to the wrong place
+            this.desiredTargetX = focusPos.x;
+            this.desiredTargetY = focusPos.y;
           }
         }
       }
@@ -1390,8 +1408,17 @@ export class TerrainSceneController {
     });
   }
 
-  private updateHoverAtPointer(clientX: number, clientY: number) {
-    const hit = this.pickTerrainFromClientXY(clientX, clientY);
+  /**
+   * Unified hit result for both terrain (editor) and battle tile picking.
+   * During battle, only gx/gy/worldX/worldY/worldZ are populated.
+   * During editor, vx/vy/worldX/worldY/worldZ are populated.
+   */
+
+  private updateHoverAtPointer(clientX: number, clientY: number): TerrainOrBattleHit | null {
+    // During battle, pick tactical grid tiles instead of underlying terrain
+    const hit = this.isBattleActive
+      ? this.pickBattleTileAtClientXY(clientX, clientY)
+      : this.pickTerrainFromClientXY(clientX, clientY);
     if (!hit) {
       if (this.hoverVx !== null || this.hoverVy !== null) {
         this.hoverVx = null;
@@ -1403,14 +1430,35 @@ export class TerrainSceneController {
       return null;
     }
 
-    if (hit.vx !== this.hoverVx || hit.vy !== this.hoverVy) {
-      this.hoverVx = hit.vx;
-      this.hoverVy = hit.vy;
-      this.brushCursor.update(this.currentMap, hit.vx, hit.vy, this.editorSettings);
+    // Normalize hit to world coordinates
+    let worldX = 0;
+    let worldY = 0;
+    let worldZ = 0;
+
+    if (this.isBattleActive && 'gx' in hit && 'gy' in hit) {
+      // Battle tile: convert grid coords to world position
+      const { worldX: wx, worldY: wy } = tacticalCellToWorld(hit.gx, hit.gy);
+      worldX = this.battleCenterX + wx;
+      worldY = this.battleCenterY + wy;
+      worldZ = sampleTerrainWorldZ(this.currentMap, worldX, worldY);
+    } else {
+      // Terrain vertex
+      worldX = (hit as TerrainHitResult).worldX ?? 0;
+      worldY = (hit as TerrainHitResult).worldY ?? 0;
+      worldZ = (hit as TerrainHitResult).worldZ ?? 0;
+    }
+
+    const hitVx = (hit as TerrainHitResult).vx ?? null;
+    const hitVy = (hit as TerrainHitResult).vy ?? null;
+
+    if (hitVx !== this.hoverVx || hitVy !== this.hoverVy) {
+      this.hoverVx = hitVx;
+      this.hoverVy = hitVy;
+      this.brushCursor.update(this.currentMap, hitVx, hitVy, this.editorSettings);
       this.emitHoverInfo();
       this.requestRender();
     }
-    return hit;
+    return { ...hit, worldX, worldY, worldZ };
   }
 
   /**
@@ -1874,12 +1922,17 @@ export class TerrainSceneController {
         const player = this.editorSettings.selectedPlayerIndex ?? 0;
         const id = `placed_${++this.placedCounter}`;
 
+        // During editor, hit always has worldX/worldY/worldZ (TerrainHitResult)
+        const worldX = hit.worldX ?? 0;
+        const worldY = hit.worldY ?? 0;
+        const worldZ = hit.worldZ ?? 0;
+
         if (templateId.startsWith('slot:')) {
           const slotName = templateId.slice('slot:'.length);
           const rotationZ = Math.random() * Math.PI * 2;
           const inst = this.modelRegistry.instantiateSlotObject(slotName, { player });
           const def = this.modelRegistry.getSlotDefinition(slotName);
-          inst.object.position.set(hit.worldX, hit.worldY, hit.worldZ);
+          inst.object.position.set(worldX, worldY, worldZ);
           inst.object.rotation.set(0, 0, rotationZ);
           inst.object.scale.set(1, 1, 1);
           inst.object.userData.placedObjectId = id;
@@ -1893,9 +1946,9 @@ export class TerrainSceneController {
             categoria: inst.categoria,
             source: inst.source,
             player,
-            worldX: hit.worldX,
-            worldY: hit.worldY,
-            worldZ: hit.worldZ,
+            worldX,
+            worldY,
+            worldZ,
             rotationZ,
             scale: [1, 1, 1],
             object: inst.object,
@@ -1927,7 +1980,8 @@ export class TerrainSceneController {
         }
 
         const isProcedural = !templateId.startsWith('custom:');
-        propObj.position.set(hit.worldX, hit.worldY, hit.worldZ);
+        const terrainHit = hit as TerrainHitResult;
+        propObj.position.set(terrainHit.worldX, terrainHit.worldY, terrainHit.worldZ);
         propObj.rotation.set(0, 0, rotationZ);
         propObj.scale.set(1, 1, 1);
         propObj.userData.placedObjectId = id;
@@ -1941,9 +1995,9 @@ export class TerrainSceneController {
           categoria,
           source,
           player,
-          worldX: hit.worldX,
-          worldY: hit.worldY,
-          worldZ: hit.worldZ,
+          worldX: terrainHit.worldX,
+          worldY: terrainHit.worldY,
+          worldZ: terrainHit.worldZ,
           rotationZ,
           scale: [1, 1, 1],
           object: propObj,
@@ -1955,14 +2009,15 @@ export class TerrainSceneController {
 
       const hit = this.updateHoverAtPointer(e.clientX, e.clientY);
       if (hit) {
+        const terrainHit = hit as TerrainHitResult;
         this.strokeBeforeVertices = cloneVertices(this.currentMap.vertices);
-        this.activeStroke = createStrokeContext(this.currentMap, hit.vx, hit.vy);
-        this.lastPaintedVx = hit.vx;
-        this.lastPaintedVy = hit.vy;
+        this.activeStroke = createStrokeContext(this.currentMap, terrainHit.vx, terrainHit.vy);
+        this.lastPaintedVx = terrainHit.vx;
+        this.lastPaintedVy = terrainHit.vy;
         const changed = applyEditorBrush(
           this.currentMap,
-          hit.vx,
-          hit.vy,
+          terrainHit.vx,
+          terrainHit.vy,
           this.editorSettings,
           this.activeStroke
         );
@@ -2085,18 +2140,19 @@ export class TerrainSceneController {
 
     const hit = this.updateHoverAtPointer(e.clientX, e.clientY);
     if (this.activeStroke && hit) {
+      const terrainHit = hit as TerrainHitResult;
       const isContinuousHeight = this.editorSettings.category === 'height';
       if (
         isContinuousHeight ||
-        hit.vx !== this.lastPaintedVx ||
-        hit.vy !== this.lastPaintedVy
+        terrainHit.vx !== this.lastPaintedVx ||
+        terrainHit.vy !== this.lastPaintedVy
       ) {
-        this.lastPaintedVx = hit.vx;
-        this.lastPaintedVy = hit.vy;
+        this.lastPaintedVx = terrainHit.vx;
+        this.lastPaintedVy = terrainHit.vy;
         const changed = applyEditorBrush(
           this.currentMap,
-          hit.vx,
-          hit.vy,
+          terrainHit.vx,
+          terrainHit.vy,
           this.editorSettings,
           this.activeStroke
         );
