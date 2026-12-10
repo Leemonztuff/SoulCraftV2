@@ -226,6 +226,26 @@ export interface BattleLootDrop {
   rebornSeeds: InheritedSeedItem[];
 }
 
+export interface TacticalVfxCue {
+  seq: number;
+  kind: 'attack' | 'ultimate' | 'summon' | 'heal' | 'hatch';
+  moveId: string;
+  moveName: string;
+  moveType: ElementType;
+  attackerUnitId: string;
+  attackerX: number;
+  attackerY: number;
+  isRuler: boolean;
+  targets: Array<{
+    unitId?: string;
+    x: number;
+    y: number;
+    damage: number;
+    effectiveness: number;
+    angleZone: 'front' | 'flank' | 'back';
+  }>;
+}
+
 export interface BattleState {
   kind: 'rival_mirror' | 'wild';
   trainerName: string | null;
@@ -246,6 +266,8 @@ export interface BattleState {
   logs: BattleLogEntry[];
   pendingDrops: BattleLootDrop;
   rebornDuringBattle: InheritedSeedItem[];
+  lastVfxCue?: TacticalVfxCue;
+  vfxQueue?: TacticalVfxCue[];
 }
 
 export interface NpcPlacement {

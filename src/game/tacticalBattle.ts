@@ -21,11 +21,16 @@ import {
   TacticalOrb,
   TacticalTile,
   TacticalUnit,
+  TacticalVfxCue,
 } from './types';
 
 let tacticalLogSeq = 1000;
+let vfxCueSeq = 1;
 function tLog(text: string, tone: BattleLogEntry['tone'] = 'neutral'): BattleLogEntry {
   return { id: tacticalLogSeq++, text, tone };
+}
+function nextVfxCue(cue: Omit<TacticalVfxCue, 'seq'>): TacticalVfxCue {
+  return { ...cue, seq: vfxCueSeq++ };
 }
 
 export function manhattan(ax: number, ay: number, bx: number, by: number): number {
@@ -739,6 +744,18 @@ export function summonOrbOnTile(state: GameState, targetX: number, targetY: numb
     tLog(`¡Invocaste un Orbe de ${creature.nickname} en (${targetX + 1},${targetY + 1})! Eclosionará al próximo turno.`, 'player'),
   ];
 
+  const summonCue = nextVfxCue({
+    kind: 'summon',
+    moveId: 'summon_orb',
+    moveName: 'Invocar Orbe',
+    moveType: SPECIES_BY_ID[creature.speciesId]?.type ?? 'Planta',
+    attackerUnitId: ruler.unitId,
+    attackerX: ruler.x,
+    attackerY: ruler.y,
+    isRuler: true,
+    targets: [{ x: targetX, y: targetY, damage: 0, effectiveness: 1, angleZone: 'front' }],
+  });
+
   return {
     ...state,
     battle: {
@@ -749,6 +766,8 @@ export function summonOrbOnTile(state: GameState, targetX: number, targetY: numb
       selectedReserveUid: nextReserve[0] ?? null,
       actionMode: 'idle',
       logs: logs.slice(-6),
+      lastVfxCue: summonCue,
+      vfxQueue: [...(battle.vfxQueue ?? []).slice(-6), summonCue],
     },
   };
 }
@@ -804,9 +823,14 @@ export function attackWithTacticalUnit(
 
   let nextOrbs = [...battle.orbs];
   let gainedXp = 0;
+  let cueTargetDamage = 0;
+  let cueEffectiveness = 1;
+  let cueAngleZone: 'front' | 'flank' | 'back' = 'front';
+  let cueTargetUnitId: string | undefined;
 
   if (targetOrb) {
     const orbDmg = Math.max(8, Math.round(attacker.attack * 1.1));
+    cueTargetDamage = orbDmg;
     const remHp = Math.max(0, targetOrb.hp - orbDmg);
     logs.push(tLog(`${attacker.name} destruyó ${remHp === 0 ? 'por completo ' : ''}el orbe enemigo (-${orbDmg} PS)!`, 'player'));
     nextOrbs = nextOrbs
@@ -828,6 +852,10 @@ export function attackWithTacticalUnit(
       rngRoll,
       angle.multiplier * highGroundBonus * boldBonus * grassCover * unescortedBonus
     );
+    cueTargetDamage = damage;
+    cueEffectiveness = effectiveness;
+    cueAngleZone = angle.zone;
+    cueTargetUnitId = targetUnit.unitId;
 
     const nextHp = Math.max(0, targetUnit.hp - damage);
     const note = [
@@ -863,6 +891,27 @@ export function attackWithTacticalUnit(
     );
   }
 
+  const attackCue = nextVfxCue({
+    kind: 'attack',
+    moveId: moveDef.id,
+    moveName: moveDef.name,
+    moveType: moveDef.type,
+    attackerUnitId: attacker.unitId,
+    attackerX: attacker.x,
+    attackerY: attacker.y,
+    isRuler: attacker.isRuler,
+    targets: [
+      {
+        unitId: cueTargetUnitId,
+        x: targetX,
+        y: targetY,
+        damage: cueTargetDamage,
+        effectiveness: cueEffectiveness,
+        angleZone: cueAngleZone,
+      },
+    ],
+  });
+
   let nextBattle: BattleState = {
     ...battle,
     units: nextUnits,
@@ -872,6 +921,8 @@ export function attackWithTacticalUnit(
       ...battle.pendingDrops,
       xp: battle.pendingDrops.xp + gainedXp,
     },
+    lastVfxCue: attackCue,
+    vfxQueue: [...(battle.vfxQueue ?? []).slice(-6), attackCue],
   };
 
   let nextState: GameState = { ...state, battle: nextBattle };
@@ -897,12 +948,14 @@ export function triggerUltimateMagic(state: GameState): GameState {
   if (caster.lifespan > 3) return state;
 
   const sp = caster.speciesId ? SPECIES_BY_ID[caster.speciesId] : null;
-  const ultName = getUltimateMoveName(sp?.type ?? 'Normal');
+  const ultType = sp?.type ?? 'Normal';
+  const ultName = getUltimateMoveName(ultType);
   const logs = [...battle.logs];
   logs.push(tLog(`¡${caster.name} libera su Magia Definitiva: ${ultName}!`, 'capture'));
 
   let nextUnits = [...battle.units];
   let hitCount = 0;
+  const ultTargets: TacticalVfxCue['targets'] = [];
 
   nextUnits = nextUnits
     .map((u) => {
@@ -911,6 +964,14 @@ export function triggerUltimateMagic(state: GameState): GameState {
         const dmg = Math.max(16, Math.round(caster.attack * 2.1));
         const rem = Math.max(0, u.hp - dmg);
         logs.push(tLog(`${ultName} impacta a ${u.name} (-${dmg} PS)!`, 'player'));
+        ultTargets.push({
+          unitId: u.unitId,
+          x: u.x,
+          y: u.y,
+          damage: dmg,
+          effectiveness: 1.5,
+          angleZone: 'front',
+        });
         return { ...u, hp: rem };
       }
       return u;
@@ -924,16 +985,38 @@ export function triggerUltimateMagic(state: GameState): GameState {
       const target = enemies[0];
       const dmg = Math.max(16, Math.round(caster.attack * 2.0));
       logs.push(tLog(`${ultName} alcanza a ${target.name} a distancia (-${dmg} PS)!`, 'player'));
+      ultTargets.push({
+        unitId: target.unitId,
+        x: target.x,
+        y: target.y,
+        damage: dmg,
+        effectiveness: 1.5,
+        angleZone: 'front',
+      });
       nextUnits = nextUnits
         .map((u) => (u.unitId === target.unitId ? { ...u, hp: Math.max(0, u.hp - dmg) } : u))
         .filter((u) => u.hp > 0 || u.isRuler);
     }
   }
 
+  const ultCue = nextVfxCue({
+    kind: 'ultimate',
+    moveId: `ult_${ultType.toLowerCase()}`,
+    moveName: ultName,
+    moveType: ultType,
+    attackerUnitId: caster.unitId,
+    attackerX: caster.x,
+    attackerY: caster.y,
+    isRuler: false,
+    targets: ultTargets,
+  });
+
   let nextBattle: BattleState = {
     ...battle,
     units: nextUnits,
     actionMode: 'idle',
+    lastVfxCue: ultCue,
+    vfxQueue: [...(battle.vfxQueue ?? []).slice(-6), ultCue],
   };
 
   // Immediately crystallizes into Inherited Seed!
@@ -964,6 +1047,27 @@ export function usePotionTactical(state: GameState, targetUnitId?: string): Game
     return u;
   });
 
+  const healCue = nextVfxCue({
+    kind: 'heal',
+    moveId: 'pocion',
+    moveName: 'Poción Vital',
+    moveType: 'Planta',
+    attackerUnitId: ruler.unitId,
+    attackerX: ruler.x,
+    attackerY: ruler.y,
+    isRuler: true,
+    targets: [
+      {
+        unitId: target.unitId,
+        x: target.x,
+        y: target.y,
+        damage: 0,
+        effectiveness: 1,
+        angleZone: 'front',
+      },
+    ],
+  });
+
   return {
     ...state,
     inventory: { ...state.inventory, potions: state.inventory.potions - 1 },
@@ -975,6 +1079,8 @@ export function usePotionTactical(state: GameState, targetUnitId?: string): Game
         ...battle.logs,
         tLog(`Usaste Poción en ${target.name} (PS ${healed}/${target.maxHp}, -1 AP).`, 'player'),
       ].slice(-6),
+      lastVfxCue: healCue,
+      vfxQueue: [...(battle.vfxQueue ?? []).slice(-6), healCue],
     },
   };
 }
@@ -1135,11 +1241,32 @@ export function runEnemyTacticalTurn(state: GameState, rngRoll = 0.94): GameStat
             'enemy'
           )
         );
+        const enemyOrbCue = nextVfxCue({
+          kind: 'attack',
+          moveId: moveDef.id,
+          moveName: moveDef.name,
+          moveType: moveDef.type,
+          attackerUnitId: enemy.unitId,
+          attackerX: curX,
+          attackerY: curY,
+          isRuler: enemy.isRuler,
+          targets: [
+            {
+              x: primaryTarget.orb.x,
+              y: primaryTarget.orb.y,
+              damage: orbDmg,
+              effectiveness: 1,
+              angleZone: 'front',
+            },
+          ],
+        });
         battle = {
           ...battle,
           orbs: battle.orbs
             .map((o) => (o.orbId === primaryTarget.orb.orbId ? { ...o, hp: remHp } : o))
             .filter((o) => o.hp > 0),
+          lastVfxCue: enemyOrbCue,
+          vfxQueue: [...(battle.vfxQueue ?? []).slice(-6), enemyOrbCue],
         };
       } else {
         const targetUnit = primaryTarget.unit;
@@ -1155,7 +1282,7 @@ export function runEnemyTacticalTurn(state: GameState, rngRoll = 0.94): GameStat
             : 1.0;
         const unescortedBonus = getUnescortedRulerBonus(battle, targetUnit);
 
-        const { damage } = calculateMoveDamage(
+        const { damage, effectiveness } = calculateMoveDamage(
           enemy,
           targetUnit,
           moveDef,
@@ -1177,11 +1304,34 @@ export function runEnemyTacticalTurn(state: GameState, rngRoll = 0.94): GameStat
           )
         );
 
+        const enemyAttackCue = nextVfxCue({
+          kind: 'attack',
+          moveId: moveDef.id,
+          moveName: moveDef.name,
+          moveType: moveDef.type,
+          attackerUnitId: enemy.unitId,
+          attackerX: curX,
+          attackerY: curY,
+          isRuler: enemy.isRuler,
+          targets: [
+            {
+              unitId: targetUnit.unitId,
+              x: targetUnit.x,
+              y: targetUnit.y,
+              damage,
+              effectiveness,
+              angleZone: angle.zone,
+            },
+          ],
+        });
+
         battle = {
           ...battle,
           units: battle.units.map((u) =>
             u.unitId === targetUnit.unitId ? { ...u, hp: nextHp } : u
           ),
+          lastVfxCue: enemyAttackCue,
+          vfxQueue: [...(battle.vfxQueue ?? []).slice(-6), enemyAttackCue],
         };
 
         if (nextHp <= 0) {

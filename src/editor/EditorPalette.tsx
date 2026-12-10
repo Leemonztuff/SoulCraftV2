@@ -25,7 +25,12 @@ import {
   Undo2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
+import {
+  ENGINE_ACTOR_PRESETS,
+  EngineActorPresetId,
+} from '../render/engineActors';
 import { PLAYER_COLORS } from '../models/modelNormalizer';
 import { ModelCategory, ModelLoadSource, ModelRegistrySnapshot } from '../models/types';
 import { TextureMappingTable } from '../terrain/textureRegistry';
@@ -63,6 +68,7 @@ export interface EditorPaletteProps {
   onChangeSelectedRotation?: (rotationDeg: number) => void;
   onDeselectPlacedObject?: () => void;
   onDeleteSelectedPlacedObject?: () => void;
+  onAddActorAtCenter?: (presetId: EngineActorPresetId) => void;
 }
 
 const BRUSH_SIZES = [1, 2, 3, 5, 8] as const;
@@ -77,6 +83,7 @@ const CATEGORIES: Array<{
   { id: 'height', label: 'Altura', icon: TrendingUp },
   { id: 'flags', label: 'Plaga/Borde', icon: Flag },
   { id: 'props', label: 'Casas y Props', icon: Box },
+  { id: 'actors', label: 'Actores/VFX', icon: Zap },
 ];
 
 const CLIFF_MODES: Array<{ id: CliffToolMode; label: string }> = [
@@ -145,6 +152,7 @@ export const EditorPalette: React.FC<EditorPaletteProps> = ({
   onChangeSelectedRotation,
   onDeselectPlacedObject,
   onDeleteSelectedPlacedObject,
+  onAddActorAtCenter,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [slotCategoryFilter, setSlotCategoryFilter] = useState<ModelCategory>('edificio');
@@ -225,8 +233,8 @@ export const EditorPalette: React.FC<EditorPaletteProps> = ({
           })}
         </div>
 
-        {/* Brush Shape & Size (hidden for props) */}
-        {settings.category !== 'props' && (
+        {/* Brush Shape & Size (hidden for props and actors) */}
+        {settings.category !== 'props' && settings.category !== 'actors' && (
           <div className="rounded-lg bg-stone-900/90 border border-stone-800 p-2.5 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-medium text-stone-400">Forma y tamaño</span>
@@ -849,6 +857,102 @@ export const EditorPalette: React.FC<EditorPaletteProps> = ({
               {(settings.propInteractionMode ?? 'place') === 'select'
                 ? 'Modo selección: clic sobre un objeto para editar su escala, rotarlo o moverlo.'
                 : 'Clic en el terreno para colocar; clic sobre un objeto ya colocado para seleccionarlo.'}
+            </p>
+          </div>
+        )}
+
+        {settings.category === 'actors' && (
+          <div className="space-y-2.5" data-testid="actors-palette-section">
+            <div className="grid grid-cols-2 gap-1 rounded-lg bg-stone-900 border border-stone-800 p-0.5">
+              {(
+                [
+                  { id: 'place' as PropInteractionMode, label: 'Colocar', icon: Plus },
+                  { id: 'select' as PropInteractionMode, label: 'Seleccionar', icon: MousePointer },
+                ] as const
+              ).map((m) => {
+                const Icon = m.icon;
+                const active = (settings.propInteractionMode ?? 'place') === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => update({ propInteractionMode: m.id })}
+                    aria-pressed={active}
+                    className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-md text-[11px] font-medium transition whitespace-nowrap ${
+                      active
+                        ? 'bg-amber-500 text-stone-950 font-semibold'
+                        : 'text-stone-300 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Icon className="w-3 h-3 shrink-0" />
+                    <span>{m.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {onAddActorAtCenter && (
+              <button
+                type="button"
+                data-testid="add-actor-center-button"
+                onClick={() =>
+                  onAddActorAtCenter(
+                    (settings.selectedActorPresetId as EngineActorPresetId) ?? 'torch_light'
+                  )
+                }
+                className="w-full py-1.5 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold text-[11px] flex items-center justify-center gap-1.5 transition whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Colocar en centro de cámara</span>
+              </button>
+            )}
+
+            <div className="space-y-1">
+              <div className="text-[10px] font-medium text-stone-400">
+                Prefabs de Motor (Luces, Triggers, Emisores)
+              </div>
+              <div className="grid grid-cols-1 gap-1.5 max-h-64 overflow-y-auto pr-0.5">
+                {ENGINE_ACTOR_PRESETS.map((preset) => {
+                  const active =
+                    (settings.selectedActorPresetId ?? 'torch_light') === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`actor-preset-${preset.id}`}
+                      onClick={() =>
+                        update({
+                          selectedActorPresetId: preset.id,
+                          propInteractionMode: 'place',
+                        })
+                      }
+                      aria-pressed={active}
+                      className={`flex items-start gap-2 px-2.5 py-2 rounded-lg border text-left transition ${
+                        active
+                          ? 'bg-amber-500/20 border-amber-400 text-stone-50'
+                          : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                      }`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm mt-1 shrink-0"
+                        style={{ backgroundColor: preset.accentHex }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-[11px] leading-tight">
+                          {preset.label}
+                        </div>
+                        <div className="text-[10px] text-stone-400 leading-snug mt-0.5">
+                          {preset.description}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <p className="text-[10px] text-stone-400 leading-snug">
+              Clic en el terreno para instanciar el actor seleccionado; clic en un gizmo para editar sus propiedades en el Inspector.
             </p>
           </div>
         )}

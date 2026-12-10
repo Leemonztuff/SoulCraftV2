@@ -101,6 +101,8 @@ export const CLIFF_FRAGMENT_SHADER = /* glsl */ `
 precision highp float;
 precision highp sampler2DArray;
 
+#define MAX_POINT_LIGHTS 8
+
 uniform sampler2DArray uCliffRockArray;
 uniform sampler2DArray uGroundAtlasArray;
 uniform float uGroundLayerIndex;
@@ -110,6 +112,17 @@ uniform vec3 uSunDirection;
 uniform vec3 uSunColor;
 uniform vec3 uSkyColor;
 uniform vec3 uGroundAmbientColor;
+uniform float uSunIntensity;
+uniform float uAmbientIntensity;
+uniform vec3 uFogColor;
+uniform vec2 uFogRange;
+uniform float uExposure;
+uniform float uLinearOutput;
+uniform float uShadingMode;
+uniform int uPointLightCount;
+uniform vec3 uPointLightPositions[MAX_POINT_LIGHTS];
+uniform vec3 uPointLightColors[MAX_POINT_LIGHTS];
+uniform float uPointLightRanges[MAX_POINT_LIGHTS];
 
 in vec3 vWorldPos;
 in vec3 vNormal;
@@ -197,6 +210,11 @@ void main() {
   }
 
   vec3 N = normalize(vNormal);
+  if (uShadingMode > 1.5) {
+    fragColor = vec4(N * 0.5 + 0.5, 1.0);
+    return;
+  }
+
   vec3 rockColor = sampleTriplanarRock(vWorldPos, N, floor(vCliffTexIndex + 0.5));
   vec3 topSoil = sampleBlendedGround(vWorldPos.xy, vLocalUV, vCornerGroundTex, vMidGroundTex, vSpanScale);
 
@@ -211,14 +229,40 @@ void main() {
     albedo = mix(rockColor, topSoil, capBlend);
   }
 
-  // Lighting + subtle vertical crevice shading (matches terrainShaders.ts on flat surfaces)
-  vec3 L = normalize(uSunDirection);
-  float nDotL = max(dot(N, L), 0.0);
-  float hemi = 0.5 + 0.5 * N.z;
-  vec3 ambient = mix(uGroundAmbientColor, uSkyColor, hemi);
-  float creviceAO = mix(0.68, 1.0, smoothstep(0.0, 0.78, N.z));
+  vec3 lit;
+  if (uShadingMode > 0.5) {
+    lit = albedo;
+  } else {
+    // Lighting + subtle vertical crevice shading (matches terrainShaders.ts on flat surfaces)
+    vec3 L = normalize(uSunDirection);
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    vec3 H = normalize(L + V);
+    float nDotL = max(dot(N, L), 0.0);
+    float hemi = 0.5 + 0.5 * N.z;
+    vec3 ambient = mix(uGroundAmbientColor, uSkyColor, hemi) * uAmbientIntensity;
+    float creviceAO = mix(0.68, 1.0, smoothstep(0.0, 0.78, N.z));
+    float spec = pow(max(dot(N, H), 0.0), 20.0) * 0.06 * uSunIntensity;
 
-  vec3 lit = albedo * creviceAO * (ambient * 0.72 + uSunColor * nDotL * 0.85);
+    lit = albedo * creviceAO * (ambient * 0.68 + uSunColor * (nDotL * 0.62 * uSunIntensity))
+             + uSunColor * spec;
+
+    for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
+      if (i >= uPointLightCount) break;
+      vec3 pVec = uPointLightPositions[i] - vWorldPos;
+      float pDist = length(pVec);
+      float pRange = max(uPointLightRanges[i], 1.0);
+      if (pDist < pRange) {
+        vec3 pDir = pVec / max(pDist, 0.001);
+        float atten = 1.0 - (pDist / pRange);
+        atten = atten * atten;
+        float pDiff = max(dot(N, pDir), 0.0);
+        vec3 pHalf = normalize(pDir + V);
+        float pSpec = pow(max(dot(N, pHalf), 0.0), 18.0);
+        lit += albedo * uPointLightColors[i] * (atten * (0.18 + 0.95 * pDiff))
+             + uPointLightColors[i] * (pSpec * atten * 0.14);
+      }
+    }
+  }
 
   if (uShowGrid > 0.5) {
     vec2 cellFrac = fract(vWorldPos.xy / 128.0);
@@ -229,8 +273,19 @@ void main() {
     }
   }
 
+  if (uShadingMode < 0.5) {
+    float camDist = length(cameraPosition - vWorldPos);
+    float fogFactor = smoothstep(uFogRange.x, uFogRange.y, camDist);
+    lit = mix(lit, uFogColor, clamp(fogFactor, 0.0, 1.0));
+  }
+
+  if (uLinearOutput > 0.5) {
+    fragColor = vec4(lit, 1.0);
+    return;
+  }
+
   // ACES Filmic tone mapping + Linear-to-sRGB encoding
-  vec3 x = lit * 1.05;
+  vec3 x = lit * uExposure;
   vec3 mapped = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
   vec3 srgb = mix(
     mapped * 12.92,

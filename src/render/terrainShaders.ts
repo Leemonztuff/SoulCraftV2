@@ -71,6 +71,8 @@ export const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
 precision highp float;
 precision highp sampler2DArray;
 
+#define MAX_POINT_LIGHTS 8
+
 uniform sampler2DArray uTerrainAtlasArray;
 uniform vec2 uAtlasSize;
 uniform float uAtlasCols;
@@ -80,6 +82,17 @@ uniform vec3 uSunDirection;
 uniform vec3 uSunColor;
 uniform vec3 uSkyColor;
 uniform vec3 uGroundAmbientColor;
+uniform float uSunIntensity;
+uniform float uAmbientIntensity;
+uniform vec3 uFogColor;
+uniform vec2 uFogRange;
+uniform float uExposure;
+uniform float uLinearOutput;
+uniform float uShadingMode;
+uniform int uPointLightCount;
+uniform vec3 uPointLightPositions[MAX_POINT_LIGHTS];
+uniform vec3 uPointLightColors[MAX_POINT_LIGHTS];
+uniform float uPointLightRanges[MAX_POINT_LIGHTS];
 
 in vec2 vTileUV;
 in vec3 vNormal;
@@ -113,6 +126,13 @@ void main() {
     return;
   }
 
+  vec3 N = normalize(vNormal);
+  if (uShadingMode > 1.5) {
+    vec3 normVis = N * 0.5 + 0.5;
+    fragColor = vec4(normVis, 1.0);
+    return;
+  }
+
   // Layer 0: Base texture (always drawn opaque)
   vec3 color = vec3(0.25, 0.45, 0.2);
   if (vTexLayers.x >= 0.0) {
@@ -133,16 +153,44 @@ void main() {
     color = mix(color, s3.rgb, s3.a);
   }
 
-  // Hemisphere + directional sun lighting
-  vec3 N = normalize(vNormal);
-  vec3 L = normalize(uSunDirection);
-  float nDotL = max(dot(N, L), 0.0);
-  float hemi = 0.5 + 0.5 * N.z;
-  vec3 ambient = mix(uGroundAmbientColor, uSkyColor, hemi);
-  vec3 lit = color * (ambient * 0.72 + uSunColor * nDotL * 0.85);
+  vec3 lit;
+  if (uShadingMode > 0.5) {
+    lit = color * mix(1.0, 0.28, clamp(vEdgeFactor, 0.0, 1.0));
+  } else {
+    // Hemisphere + directional sun lighting + dynamic point lights + slope cavity AO
+    vec3 L = normalize(uSunDirection);
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    vec3 H = normalize(L + V);
 
-  // Map-edge darkening
-  lit *= mix(1.0, 0.28, clamp(vEdgeFactor, 0.0, 1.0));
+    float nDotL = max(dot(N, L), 0.0);
+    float hemi = 0.5 + 0.5 * N.z;
+    vec3 ambient = mix(uGroundAmbientColor, uSkyColor, hemi) * uAmbientIntensity;
+    float slopeAO = mix(0.82, 1.0, smoothstep(0.35, 0.92, N.z));
+    float spec = pow(max(dot(N, H), 0.0), 22.0) * 0.065 * uSunIntensity;
+
+    lit = color * slopeAO * (ambient * 0.68 + uSunColor * (nDotL * 0.62 * uSunIntensity))
+             + uSunColor * spec;
+
+    for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
+      if (i >= uPointLightCount) break;
+      vec3 pVec = uPointLightPositions[i] - vWorldPos;
+      float pDist = length(pVec);
+      float pRange = max(uPointLightRanges[i], 1.0);
+      if (pDist < pRange) {
+        vec3 pDir = pVec / max(pDist, 0.001);
+        float atten = 1.0 - (pDist / pRange);
+        atten = atten * atten;
+        float pDiff = max(dot(N, pDir), 0.0);
+        vec3 pHalf = normalize(pDir + V);
+        float pSpec = pow(max(dot(N, pHalf), 0.0), 18.0);
+        lit += color * uPointLightColors[i] * (atten * (0.18 + 0.95 * pDiff))
+             + uPointLightColors[i] * (pSpec * atten * 0.14);
+      }
+    }
+
+    // Map-edge darkening
+    lit *= mix(1.0, 0.28, clamp(vEdgeFactor, 0.0, 1.0));
+  }
 
   // Optional tile grid overlay
   if (uShowGrid > 0.5) {
@@ -156,8 +204,20 @@ void main() {
     }
   }
 
+  if (uShadingMode < 0.5) {
+    // Smooth atmospheric distance fog matching Three.js Fog range
+    float camDist = length(cameraPosition - vWorldPos);
+    float fogFactor = smoothstep(uFogRange.x, uFogRange.y, camDist);
+    lit = mix(lit, uFogColor, clamp(fogFactor, 0.0, 1.0));
+  }
+
+  if (uLinearOutput > 0.5) {
+    fragColor = vec4(lit, 1.0);
+    return;
+  }
+
   // ACES Filmic tone mapping + Linear-to-sRGB encoding (WebGL2 GLSL3)
-  vec3 x = lit * 1.05;
+  vec3 x = lit * uExposure;
   vec3 mapped = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
   vec3 srgb = mix(
     mapped * 12.92,

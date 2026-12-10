@@ -6,6 +6,10 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import {
   applyEditorBrush,
   cloneVertices,
@@ -31,6 +35,28 @@ import { ImportedMapExtras } from '../terrain/w3xLoader';
 import { W3ICameraBounds } from '../terrain/w3xParsers';
 import { BrushCursorOverlay } from './brushCursor';
 import { CliffAndRampRenderGroup, createCliffAndRampRenderGroup } from './cliffGeometry';
+import {
+  AtmosphericSkyDome,
+  EngineEnvironmentSettings,
+  EngineSceneDocument,
+  SceneOutlinerNode,
+  ViewportShadingMode,
+  applyShadowFlags,
+  computeFogDistances,
+  createAtmosphericSkyDome,
+  createDefaultEngineEnvironment,
+  getAtmospherePalette,
+  serializeEngineSceneDocument,
+  sunAnglesToDirection,
+} from './engineEnvironment';
+import {
+  EngineActor,
+  EngineActorPresetId,
+  createActorEditorGizmo,
+  createEngineActorFromPreset,
+  evaluateEnterTriggersForPosition,
+  evaluateLightFlickerMultiplier,
+} from './engineActors';
 import { SelectionVisualOverlay } from './selectionFeedback';
 import { createInstancedGroundMeshChunked, ChunkedInstancedGroundResult } from './terrainMesh';
 import { createInstancedWaterMeshChunked, ChunkedInstancedWaterResult } from './waterMesh';
@@ -44,6 +70,26 @@ import { BattleArenaLayer, ProjectedBattleUnit } from './BattleArenaLayer';
 import { WORLD_MAPS, isWorldPositionWalkable, sampleTerrainWorldZ } from '../game/maps';
 import { tacticalCellToWorld } from '../game/battleArenaMap';
 import { AppScreenMode, GameState, MapId, MapPropPlacement } from '../game/types';
+import { VfxEngine } from '../vfx/VfxEngine';
+import {
+  CustomHiveVfxOverride,
+  ReactionBannerState,
+  ScreenFlashState,
+  VfxEngineMetrics,
+  VfxPerformanceProfile,
+  VfxQualityPreset,
+} from '../vfx/types';
+import { TemplateActionLayer } from './TemplateActionLayer';
+import {
+  FpsState,
+  FpsWeaponId,
+  FpsWorldBundle,
+  GameTemplateId,
+  ZeldaState,
+  ZeldaWorldBundle,
+} from '../templates/types';
+import { stepZeldaSimulation } from '../templates/zeldaTemplate';
+import { stepFpsSimulation } from '../templates/fpsTemplate';
 
 export interface TerrainSceneStats {
   tileCount: number;
@@ -53,8 +99,14 @@ export interface TerrainSceneStats {
   shallowWaterCount: number;
   deepWaterCount: number;
   drawCalls: number;
+  triangles: number;
+  geometries: number;
+  textures: number;
+  frameMs: number;
   fps: number;
   isSoftwareGl: boolean;
+  bloomActive: boolean;
+  shadowsActive: boolean;
 }
 
 export interface HoverVertexInfo {
@@ -147,10 +199,50 @@ export class TerrainSceneController {
   private readonly onCustomModelsChanged?: (names: string[]) => void;
   private readonly onModelsSnapshot?: (snapshot: ModelRegistrySnapshot) => void;
   private readonly onSelectedPlacedObjectChange?: (selected: PlacedObjectSummary | null) => void;
+  private readonly onSelectedActorChange?: (actor: EngineActor | null) => void;
+  private readonly onTriggerAction?: (actor: EngineActor) => void;
+  private readonly onOutlinerChange?: (nodes: SceneOutlinerNode[]) => void;
+  private readonly onEnvironmentChange?: (env: EngineEnvironmentSettings) => void;
 
   private readonly modelRegistry = new ModelSlotRegistry();
   private readonly unsubscribeModels: () => void;
   private sceneEnvironmentTex: THREE.Texture | null = null;
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly dirLight: THREE.DirectionalLight;
+  private readonly skyDome: AtmosphericSkyDome;
+  private readonly sunDirVec = new THREE.Vector3();
+  private envSettings: EngineEnvironmentSettings = createDefaultEngineEnvironment('daylight');
+  private viewportShadingMode: ViewportShadingMode = 'lit';
+  private translationSnap = 0;
+  private rotationSnapDeg = 0;
+  private editorSimulationEnabled = true;
+  private worldVfxEngine: VfxEngine;
+  private readonly engineActorsGroup = new THREE.Group();
+  private readonly engineActorGizmosGroup = new THREE.Group();
+  private readonly engineActorLightsGroup = new THREE.Group();
+  private engineActorRecords: Array<{
+    actor: EngineActor;
+    gizmo: THREE.Group;
+    light: THREE.PointLight | null;
+    seed: number;
+    emitterAccum: number;
+  }> = [];
+  private selectedActorId: string | null = null;
+  private hiddenActorIds = new Set<string>();
+  private insideTriggerIds = new Set<string>();
+  private firedOnceTriggerIds = new Set<string>();
+  private readonly shaderPointPositions = Array.from({ length: 8 }, () => new THREE.Vector3());
+  private readonly shaderPointColors = Array.from({ length: 8 }, () => new THREE.Color(0, 0, 0));
+  private readonly shaderPointRanges = new Float32Array(8);
+  private readonly tmpPointColor = new THREE.Color();
+  private composer: EffectComposer | null = null;
+  private renderPass: RenderPass | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private outputPass: OutputPass | null = null;
+  private terrainVisible = true;
+  private waterVisible = true;
+  private skyVisible = true;
+  private hiddenPlacedIds = new Set<string>();
   private placedPropsGroup = new THREE.Group();
   private placedObjectRecords: PlacedObjectRecord[] = [];
   private placedCounter = 0;
@@ -212,6 +304,9 @@ export class TerrainSceneController {
   private desiredCameraYawDeg = 0;
   private playZoomDistance = 1080;
   private cameraShakeAmount = 0;
+  private hitStopTimer = 0;
+  private cameraPunchOffset = 0;
+  private lastVfxHudSig = '';
   private lastSelectedBattleUnitId: string | null = null;
 
   private keysHeld = new Set<string>();
@@ -234,6 +329,7 @@ export class TerrainSceneController {
   private lastStatsTime = performance.now();
   private framesSinceStats = 0;
   private currentFps = 0;
+  private smoothedFrameMs = 16.6;
 
   private appMode: AppScreenMode = 'title';
   private editorPreviewMapId: MapId | null = null;
@@ -268,6 +364,44 @@ export class TerrainSceneController {
   private readonly onBattleTileClicked?: (gx: number, gy: number) => void;
   private readonly onBattleTileHover?: (cell: { gx: number; gy: number } | null) => void;
   private readonly onBattleProjectedMarkers?: (markers: ProjectedBattleUnit[]) => void;
+  private readonly onVfxHudState?: (state: {
+    flash: ScreenFlashState;
+    reaction: ReactionBannerState | null;
+    metrics: VfxEngineMetrics;
+  }) => void;
+
+  private readonly templateActionLayer: TemplateActionLayer;
+  private activeTemplateId: GameTemplateId = 'pokemon_rpg';
+  private zeldaBundle: ZeldaWorldBundle | null = null;
+  private zeldaState: ZeldaState | null = null;
+  private fpsBundle: FpsWorldBundle | null = null;
+  private fpsState: FpsState | null = null;
+  private lastZeldaVfxSeq = 0;
+  private lastFpsVfxSeq = 0;
+  private zeldaAttackQueued = false;
+  private zeldaDashQueued = false;
+  private zeldaArcaneQueued = false;
+  private zeldaShieldTouchHeld = false;
+  private fpsJumpQueued = false;
+  private fpsReloadQueued = false;
+  private fpsSwitchWeaponQueued: FpsWeaponId | undefined = undefined;
+  private fpsFireHeld = false;
+  private fpsTouchFireHeld = false;
+  private fpsPointerLocked = false;
+  private fpsDragLookActive = false;
+  private fpsLookDeltaYaw = 0;
+  private fpsLookDeltaPitch = 0;
+  private zeldaShakeTimer = 0;
+  private zeldaHudEmitMs = 0;
+  private fpsHudEmitMs = 0;
+
+  private readonly onZeldaStateChange?: (state: ZeldaState) => void;
+  private readonly onFpsStateChange?: (state: FpsState) => void;
+  private readonly onPointerLockChange?: (locked: boolean) => void;
+  private readonly onTemplateEvents?: (
+    templateId: GameTemplateId,
+    events: string[]
+  ) => void;
 
   constructor(
     container: HTMLElement,
@@ -282,6 +416,11 @@ export class TerrainSceneController {
       onCustomModelsChanged?: (names: string[]) => void;
       onModelsSnapshot?: (snapshot: ModelRegistrySnapshot) => void;
       onSelectedPlacedObjectChange?: (selected: PlacedObjectSummary | null) => void;
+      onSelectedActorChange?: (actor: EngineActor | null) => void;
+      onTriggerAction?: (actor: EngineActor) => void;
+      onOutlinerChange?: (nodes: SceneOutlinerNode[]) => void;
+      onEnvironmentChange?: (env: EngineEnvironmentSettings) => void;
+      initialEnvironment?: EngineEnvironmentSettings;
       showGrid?: boolean;
       wireframe?: boolean;
       textureTable?: TextureMappingTable;
@@ -301,6 +440,15 @@ export class TerrainSceneController {
       onBattleTileClicked?: (gx: number, gy: number) => void;
       onBattleTileHover?: (cell: { gx: number; gy: number } | null) => void;
       onBattleProjectedMarkers?: (markers: ProjectedBattleUnit[]) => void;
+      onVfxHudState?: (state: {
+        flash: ScreenFlashState;
+        reaction: ReactionBannerState | null;
+        metrics: VfxEngineMetrics;
+      }) => void;
+      onZeldaStateChange?: (state: ZeldaState) => void;
+      onFpsStateChange?: (state: FpsState) => void;
+      onPointerLockChange?: (locked: boolean) => void;
+      onTemplateEvents?: (templateId: GameTemplateId, events: string[]) => void;
     }
   ) {
     this.container = container;
@@ -309,11 +457,23 @@ export class TerrainSceneController {
     this.onHoverVertex = options?.onHoverVertex;
     this.onModelsSnapshot = options?.onModelsSnapshot;
     this.onSelectedPlacedObjectChange = options?.onSelectedPlacedObjectChange;
+    this.onSelectedActorChange = options?.onSelectedActorChange;
+    this.onTriggerAction = options?.onTriggerAction;
+    this.onOutlinerChange = options?.onOutlinerChange;
+    this.onEnvironmentChange = options?.onEnvironmentChange;
+    if (options?.initialEnvironment) {
+      this.envSettings = { ...options.initialEnvironment };
+    }
     this.onGamePlayerStep = options?.onGamePlayerStep;
     this.onGameObjectClicked = options?.onGameObjectClicked;
     this.onBattleTileClicked = options?.onBattleTileClicked;
     this.onBattleTileHover = options?.onBattleTileHover;
     this.onBattleProjectedMarkers = options?.onBattleProjectedMarkers;
+    this.onVfxHudState = options?.onVfxHudState;
+    this.onZeldaStateChange = options?.onZeldaStateChange;
+    this.onFpsStateChange = options?.onFpsStateChange;
+    this.onPointerLockChange = options?.onPointerLockChange;
+    this.onTemplateEvents = options?.onTemplateEvents;
     this.isSoftwareGl = detectSoftwareWebGL();
     this.currentMap = initialMap;
     this.currentTextureTable = options?.textureTable;
@@ -339,7 +499,9 @@ export class TerrainSceneController {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = this.envSettings.exposure;
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.envSettings.shadowsEnabled;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     );
@@ -352,21 +514,43 @@ export class TerrainSceneController {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#141a21');
-    this.scene.fog = new THREE.Fog('#141a21', 4200, 14000);
+    this.scene.fog = new THREE.Fog('#8ebcd9', 4200, 14500);
 
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.sceneEnvironmentTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environment = this.sceneEnvironmentTex;
     pmremGenerator.dispose();
 
-    const hemiLight = new THREE.HemisphereLight('#d6ecff', '#584e42', 0.95);
-    const dirLight = new THREE.DirectionalLight('#fff2d6', 1.35);
-    dirLight.position.set(450, -550, 720);
-    this.scene.add(hemiLight, dirLight);
+    this.hemiLight = new THREE.HemisphereLight('#a4d4f5', '#5a5042', this.envSettings.ambientIntensity);
+    this.dirLight = new THREE.DirectionalLight('#fff2d6', this.envSettings.sunIntensity);
+    this.dirLight.castShadow = !this.isSoftwareGl && this.envSettings.shadowsEnabled;
+    const shadowSize = this.isSoftwareGl ? 512 : 2048;
+    this.dirLight.shadow.mapSize.set(shadowSize, shadowSize);
+    this.dirLight.shadow.camera.near = 100;
+    this.dirLight.shadow.camera.far = 5200;
+    const shadowExtent = 1450;
+    this.dirLight.shadow.camera.left = -shadowExtent;
+    this.dirLight.shadow.camera.right = shadowExtent;
+    this.dirLight.shadow.camera.top = shadowExtent;
+    this.dirLight.shadow.camera.bottom = -shadowExtent;
+    this.dirLight.shadow.bias = -0.0005;
+    this.dirLight.shadow.normalBias = 0.02;
+    this.dirLight.shadow.radius = 2.4;
+    this.scene.add(this.hemiLight, this.dirLight, this.dirLight.target);
+
+    this.skyDome = createAtmosphericSkyDome();
+    this.scene.add(this.skyDome.mesh);
 
     this.scene.add(this.brushCursor.group);
     this.scene.add(this.placedPropsGroup);
     this.scene.add(this.selectionFeedback.group);
+
+    this.engineActorsGroup.add(this.engineActorLightsGroup, this.engineActorGizmosGroup);
+    this.engineActorGizmosGroup.visible = this.appMode === 'editor';
+    this.scene.add(this.engineActorsGroup);
+
+    this.worldVfxEngine = new VfxEngine(this.isSoftwareGl);
+    this.scene.add(this.worldVfxEngine.group);
 
     this.gameWorldLayer = new GameWorldLayer(this.modelRegistry, (name) =>
       this.customModelTemplates.get(name)
@@ -374,8 +558,15 @@ export class TerrainSceneController {
     this.gameWorldLayer.group.visible = this.appMode !== 'editor';
     this.scene.add(this.gameWorldLayer.group);
 
-    this.battleArenaLayer = new BattleArenaLayer(this.modelRegistry);
+    this.battleArenaLayer = new BattleArenaLayer(this.modelRegistry, this.isSoftwareGl);
     this.scene.add(this.battleArenaLayer.group);
+    const initialVfxProfile = this.battleArenaLayer.vfxEngine.getProfile();
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, initialVfxProfile.pixelRatioCap)
+    );
+
+    this.templateActionLayer = new TemplateActionLayer();
+    this.scene.add(this.templateActionLayer.worldGroup);
 
     // Battle dome: hemisphere enclosing the battle arena in Z-up space.
     // Rotated +PI/2 around X so the dome pole faces +Z (sky), with thetaLength = 0.65*PI
@@ -401,6 +592,9 @@ export class TerrainSceneController {
 
     this.camera = new THREE.PerspectiveCamera(45, width / height, 20, 26000);
     this.camera.up.set(0, 0, 1);
+    this.templateActionLayer.fpsViewmodelGroup.scale.setScalar(12);
+    this.camera.add(this.templateActionLayer.fpsViewmodelGroup);
+    this.scene.add(this.camera);
     this.updateCameraTransform();
 
     this.transformControls = new TransformControls(this.camera, this.renderer.domElement);
@@ -412,6 +606,8 @@ export class TerrainSceneController {
       this.isGizmoDragging = Boolean((event as { value?: boolean }).value);
       if (!this.isGizmoDragging) {
         this.emitSelectedPlacedObject();
+        this.emitSelectedActor();
+        this.emitOutlinerNodes();
       }
       this.requestRender();
     });
@@ -454,19 +650,769 @@ export class TerrainSceneController {
       this.snapCameraToGameMode();
     }
 
+    this.applyEnvironmentToScene();
     this.bindEvents();
     this.requestRender();
   }
 
+  private isPostProcessingActive(): boolean {
+    if (this.isSoftwareGl) return false;
+    if (!this.envSettings.bloomEnabled) return false;
+    const vfxQuality = this.battleArenaLayer.vfxEngine.getProfile().resolved;
+    return vfxQuality !== 'low';
+  }
+
+  private ensureComposer(width: number, height: number): EffectComposer {
+    if (!this.composer) {
+      const renderTarget = new THREE.WebGLRenderTarget(width, height, {
+        type: THREE.HalfFloatType,
+      });
+      this.composer = new EffectComposer(this.renderer, renderTarget);
+      this.renderPass = new RenderPass(this.scene, this.camera);
+      this.bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(width, height),
+        this.envSettings.bloomStrength,
+        this.envSettings.bloomRadius,
+        this.envSettings.bloomThreshold
+      );
+      this.outputPass = new OutputPass();
+      this.composer.addPass(this.renderPass);
+      this.composer.addPass(this.bloomPass);
+      this.composer.addPass(this.outputPass);
+    }
+    return this.composer;
+  }
+
+  private updateSunRigPosition(): void {
+    sunAnglesToDirection(
+      this.envSettings.sunAzimuthDeg,
+      this.envSettings.sunElevationDeg,
+      this.sunDirVec
+    );
+    this.dirLight.target.position.set(this.targetX, this.targetY, 0);
+    this.dirLight.position.set(
+      this.targetX + this.sunDirVec.x * 1900,
+      this.targetY + this.sunDirVec.y * 1900,
+      this.sunDirVec.z * 1900
+    );
+    this.dirLight.target.updateMatrixWorld();
+
+    const palette = getAtmospherePalette(this.envSettings.preset);
+    const sunGlow =
+      this.envSettings.preset === 'sunset'
+        ? 1.35
+        : this.envSettings.preset === 'night'
+          ? 0.65
+          : this.envSettings.preset === 'storm'
+            ? 0.45
+            : 1.05;
+    this.skyDome.update(this.sunDirVec, palette, this.targetX, this.targetY, {
+      sunGlow,
+      exposure: this.envSettings.exposure,
+      linearOutput: this.isPostProcessingActive(),
+    });
+  }
+
+  private applyEnvironmentToScene(): void {
+    const env = this.envSettings;
+    const palette = getAtmospherePalette(env.preset);
+    const linearOut = this.isPostProcessingActive() ? 1.0 : 0.0;
+    const fogRange = computeFogDistances(env.fogDensity);
+    const shadowsActive = !this.isSoftwareGl && env.shadowsEnabled;
+
+    this.renderer.toneMappingExposure = env.exposure;
+    this.renderer.shadowMap.enabled = shadowsActive;
+    this.dirLight.castShadow = shadowsActive;
+    this.dirLight.color.set(palette.sunColor);
+    this.dirLight.intensity = env.sunIntensity;
+    this.hemiLight.color.set(palette.skyHorizon);
+    this.hemiLight.groundColor.set(palette.groundAmbient);
+    this.hemiLight.intensity = env.ambientIntensity;
+
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.set(palette.fogColor);
+    }
+    if (this.scene.fog instanceof THREE.Fog) {
+      this.scene.fog.color.set(palette.fogColor);
+      this.scene.fog.near = fogRange.near;
+      this.scene.fog.far = fogRange.far;
+    }
+
+    if (this.bloomPass) {
+      this.bloomPass.strength = env.bloomStrength;
+      this.bloomPass.radius = env.bloomRadius;
+      this.bloomPass.threshold = env.bloomThreshold;
+    }
+
+    this.updateSunRigPosition();
+
+    const syncUniforms = (mat: THREE.ShaderMaterial) => {
+      if (mat.uniforms.uSunDirection) {
+        (mat.uniforms.uSunDirection.value as THREE.Vector3).copy(this.sunDirVec);
+      }
+      if (mat.uniforms.uSunColor) {
+        (mat.uniforms.uSunColor.value as THREE.Color).set(palette.sunColor);
+      }
+      if (mat.uniforms.uSkyColor) {
+        (mat.uniforms.uSkyColor.value as THREE.Color).set(palette.skyHorizon);
+      }
+      if (mat.uniforms.uGroundAmbientColor) {
+        (mat.uniforms.uGroundAmbientColor.value as THREE.Color).set(palette.groundAmbient);
+      }
+      if (mat.uniforms.uSunIntensity) {
+        mat.uniforms.uSunIntensity.value = env.sunIntensity;
+      }
+      if (mat.uniforms.uAmbientIntensity) {
+        mat.uniforms.uAmbientIntensity.value = env.ambientIntensity;
+      }
+      if (mat.uniforms.uFogColor) {
+        (mat.uniforms.uFogColor.value as THREE.Color).set(palette.fogColor);
+      }
+      if (mat.uniforms.uFogRange) {
+        (mat.uniforms.uFogRange.value as THREE.Vector2).set(fogRange.near, fogRange.far);
+      }
+      if (mat.uniforms.uExposure) {
+        mat.uniforms.uExposure.value = env.exposure;
+      }
+      if (mat.uniforms.uLinearOutput) {
+        mat.uniforms.uLinearOutput.value = linearOut;
+      }
+      if (mat.uniforms.uShadingMode) {
+        mat.uniforms.uShadingMode.value =
+          this.viewportShadingMode === 'normals'
+            ? 2.0
+            : this.viewportShadingMode === 'unlit'
+              ? 1.0
+              : 0.0;
+      }
+    };
+
+    if (this.groundResult) {
+      syncUniforms(this.groundResult.material);
+      for (const chunk of this.groundResult.chunks) {
+        chunk.mesh.visible = this.terrainVisible;
+      }
+    }
+    if (this.cliffResult) {
+      syncUniforms(this.cliffResult.material);
+      this.cliffResult.group.visible = this.terrainVisible;
+    }
+    if (this.waterResult) {
+      const wm = this.waterResult.material;
+      syncUniforms(wm);
+      (wm.uniforms.uShallowLightColor.value as THREE.Color).set(palette.shallowLightColor);
+      (wm.uniforms.uShallowMidColor.value as THREE.Color).set(palette.shallowMidColor);
+      (wm.uniforms.uDeepColor.value as THREE.Color).set(palette.deepWaterColor);
+      if (wm.uniforms.uWaveScale) {
+        wm.uniforms.uWaveScale.value = env.waterWaveScale;
+      }
+      for (const chunk of this.waterResult.chunks) {
+        chunk.mesh.visible = this.waterVisible;
+      }
+    }
+
+    this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+    this.skyDome.mesh.visible = this.skyVisible;
+    this.gameWorldLayer.setShadowsEnabled(shadowsActive);
+    this.battleArenaLayer.setShadowsEnabled(shadowsActive);
+    applyShadowFlags(this.placedPropsGroup, shadowsActive, shadowsActive);
+  }
+
+  public setEnvironmentSettings(next: EngineEnvironmentSettings): void {
+    this.envSettings = { ...next };
+    this.applyEnvironmentToScene();
+    this.onEnvironmentChange?.({ ...this.envSettings });
+    this.emitOutlinerNodes();
+    this.requestRender();
+  }
+
+  public getEnvironmentSettings(): EngineEnvironmentSettings {
+    return { ...this.envSettings };
+  }
+
+  public getSceneOutlinerNodes(): SceneOutlinerNode[] {
+    const palette = getAtmospherePalette(this.envSettings.preset);
+    const nodes: SceneOutlinerNode[] = [
+      {
+        id: 'sys:sky',
+        kind: 'atmosphere',
+        label: `Cúpula Atmosférica (${palette.label})`,
+        subtitle: `Exposición ${this.envSettings.exposure.toFixed(2)}`,
+        visible: this.skyVisible,
+        selectable: false,
+      },
+      {
+        id: 'sys:sun',
+        kind: 'light',
+        label: 'Luz Solar Direccional',
+        subtitle: `Az ${Math.round(this.envSettings.sunAzimuthDeg)}° · El ${Math.round(this.envSettings.sunElevationDeg)}°`,
+        visible: this.dirLight.visible,
+        selectable: false,
+      },
+      {
+        id: 'sys:terrain',
+        kind: 'terrain',
+        label: `Terreno W3E (${this.currentMap.widthInVertices - 1}×${this.currentMap.heightInVertices - 1})`,
+        subtitle: `${this.groundResult?.tileCount ?? 0} casillas`,
+        visible: this.terrainVisible,
+        selectable: false,
+      },
+      {
+        id: 'sys:water',
+        kind: 'water',
+        label: 'Sistema de Agua & Espuma',
+        subtitle: `${this.waterResult?.tileCount ?? 0} casillas`,
+        visible: this.waterVisible,
+        selectable: false,
+      },
+    ];
+
+    for (const rec of this.engineActorRecords) {
+      const a = rec.actor;
+      const outlinerKind: SceneOutlinerNode['kind'] =
+        a.kind === 'point_light'
+          ? 'light'
+          : a.kind === 'trigger_zone'
+            ? 'trigger'
+            : a.kind === 'vfx_emitter'
+              ? 'vfx_emitter'
+              : 'spawn';
+      nodes.push({
+        id: `actor:${a.id}`,
+        kind: outlinerKind,
+        label: a.name,
+        subtitle:
+          a.kind === 'point_light'
+            ? `${a.color ?? '#ff8c38'} · R${Math.round(a.range ?? 640)}`
+            : a.kind === 'trigger_zone'
+              ? `${a.action ?? 'spawn_vfx'} · R${Math.round(a.radius ?? 160)}`
+              : a.kind === 'vfx_emitter'
+                ? `${a.element ?? 'Fuego'} · ${a.ratePerSec ?? 12}/s`
+                : `${Math.round(a.worldX)}, ${Math.round(a.worldY)}`,
+        visible: !this.hiddenActorIds.has(a.id),
+        selectable: true,
+        actorId: a.id,
+        worldX: a.worldX,
+        worldY: a.worldY,
+        worldZ: sampleTerrainWorldZ(this.currentMap, a.worldX, a.worldY) + a.heightOffsetZ,
+      });
+    }
+
+    for (const rec of this.placedObjectRecords) {
+      nodes.push({
+        id: `prop:${rec.id}`,
+        kind: 'prop',
+        label: rec.label,
+        subtitle: `${Math.round(rec.worldX)}, ${Math.round(rec.worldY)}`,
+        visible: !this.hiddenPlacedIds.has(rec.id),
+        selectable: true,
+        placedId: rec.id,
+        worldX: rec.worldX,
+        worldY: rec.worldY,
+        worldZ: rec.worldZ,
+      });
+    }
+
+    if (this.editorPreviewMapId) {
+      const def = WORLD_MAPS[this.editorPreviewMapId];
+      for (const npc of def.npcs) {
+        nodes.push({
+          id: `entity:${npc.id}`,
+          kind: 'entity',
+          label: `NPC: ${npc.name}`,
+          subtitle: `${Math.round(npc.worldX)}, ${Math.round(npc.worldY)}`,
+          visible: true,
+          selectable: false,
+          worldX: npc.worldX,
+          worldY: npc.worldY,
+        });
+      }
+      for (const item of def.interactables) {
+        nodes.push({
+          id: `entity:${item.id}`,
+          kind: 'entity',
+          label: item.label,
+          subtitle: `${Math.round(item.worldX)}, ${Math.round(item.worldY)}`,
+          visible: true,
+          selectable: false,
+          worldX: item.worldX,
+          worldY: item.worldY,
+        });
+      }
+    }
+
+    return nodes;
+  }
+
+  private emitOutlinerNodes(): void {
+    this.onOutlinerChange?.(this.getSceneOutlinerNodes());
+  }
+
+  public setNodeVisibility(nodeId: string, visible: boolean): void {
+    if (nodeId === 'sys:sky') {
+      this.skyVisible = visible;
+    } else if (nodeId === 'sys:sun') {
+      this.dirLight.visible = visible;
+    } else if (nodeId === 'sys:terrain') {
+      this.terrainVisible = visible;
+    } else if (nodeId === 'sys:water') {
+      this.waterVisible = visible;
+    } else if (nodeId.startsWith('actor:')) {
+      const actorId = nodeId.slice('actor:'.length);
+      if (visible) {
+        this.hiddenActorIds.delete(actorId);
+      } else {
+        this.hiddenActorIds.add(actorId);
+      }
+      const rec = this.engineActorRecords.find((r) => r.actor.id === actorId);
+      if (rec) {
+        rec.gizmo.visible = visible;
+        if (rec.light) rec.light.visible = visible && rec.actor.enabled;
+      }
+    } else if (nodeId.startsWith('prop:')) {
+      const placedId = nodeId.slice('prop:'.length);
+      if (visible) {
+        this.hiddenPlacedIds.delete(placedId);
+      } else {
+        this.hiddenPlacedIds.add(placedId);
+      }
+      const rec = this.placedObjectRecords.find((r) => r.id === placedId);
+      if (rec) {
+        rec.object.visible = visible;
+      }
+    }
+    this.applyEnvironmentToScene();
+    this.emitOutlinerNodes();
+    this.requestRender();
+  }
+
+  public focusCameraOnWorldPoint(worldX: number, worldY: number, distance = 980): void {
+    this.desiredTargetX = worldX;
+    this.desiredTargetY = worldY;
+    this.desiredCameraDistance = Math.max(480, Math.min(2400, distance));
+    this.requestRender();
+  }
+
+  public focusCameraOnPlacedObject(id: string): void {
+    const rec = this.placedObjectRecords.find((r) => r.id === id);
+    if (!rec) return;
+    this.selectPlacedObject(id);
+    this.focusCameraOnWorldPoint(rec.worldX, rec.worldY, 920);
+  }
+
+  public focusCameraOnActor(id: string): void {
+    const rec = this.engineActorRecords.find((r) => r.actor.id === id);
+    if (!rec) return;
+    this.selectEngineActor(id);
+    this.focusCameraOnWorldPoint(rec.actor.worldX, rec.actor.worldY, 920);
+  }
+
+  public setViewportShadingMode(mode: ViewportShadingMode): void {
+    this.viewportShadingMode = mode;
+    this.applyEnvironmentToScene();
+    this.requestRender();
+  }
+
+  public getViewportShadingMode(): ViewportShadingMode {
+    return this.viewportShadingMode;
+  }
+
+  public setSnapSettings(snap: { translationSnap?: number; rotationSnapDeg?: number }): void {
+    if (snap.translationSnap !== undefined) {
+      this.translationSnap = Math.max(0, snap.translationSnap);
+      this.transformControls.setTranslationSnap(
+        this.translationSnap > 0 ? this.translationSnap : null
+      );
+    }
+    if (snap.rotationSnapDeg !== undefined) {
+      this.rotationSnapDeg = Math.max(0, snap.rotationSnapDeg);
+      this.transformControls.setRotationSnap(
+        this.rotationSnapDeg > 0 ? THREE.MathUtils.degToRad(this.rotationSnapDeg) : null
+      );
+    }
+    this.requestRender();
+  }
+
+  public setCameraPreset(preset: 'perspective' | 'top' | 'cinematic'): void {
+    if (preset === 'top') {
+      this.desiredCameraPitchDeg = 85;
+      this.desiredCameraYawDeg = 0;
+      this.desiredCameraDistance = Math.max(1150, this.cameraDistance);
+    } else if (preset === 'cinematic') {
+      this.desiredCameraPitchDeg = 24;
+      this.desiredCameraYawDeg = 28;
+      this.desiredCameraDistance = 880;
+    } else {
+      this.desiredCameraPitchDeg = 56;
+      this.desiredCameraYawDeg = 0;
+      this.desiredCameraDistance = 1650;
+    }
+    this.requestRender();
+  }
+
+  public setEditorSimulationEnabled(enabled: boolean): void {
+    this.editorSimulationEnabled = enabled;
+    this.requestRender();
+  }
+
+  public getEditorSimulationEnabled(): boolean {
+    return this.editorSimulationEnabled;
+  }
+
+  public getPlayerSpawnActor(): EngineActor | null {
+    const rec = this.engineActorRecords.find(
+      (r) => r.actor.kind === 'player_spawn' && r.actor.enabled
+    );
+    return rec ? { ...rec.actor } : null;
+  }
+
+  private syncPointLightsToShaders(timeSec: number): void {
+    let count = 0;
+    const isAnimatingLights =
+      this.appMode === 'playing' || (this.appMode === 'editor' && this.editorSimulationEnabled);
+
+    for (const rec of this.engineActorRecords) {
+      const actor = rec.actor;
+      if (actor.kind !== 'point_light') continue;
+      const isVisible =
+        actor.enabled && !this.hiddenActorIds.has(actor.id) && !this.isBattleActive;
+      const mult = isAnimatingLights
+        ? evaluateLightFlickerMultiplier(actor.flicker, timeSec, rec.seed)
+        : 1.0;
+
+      const worldZ = sampleTerrainWorldZ(this.currentMap, actor.worldX, actor.worldY);
+      const pz = worldZ + actor.heightOffsetZ;
+      if (rec.light) {
+        rec.light.visible = isVisible;
+        rec.light.color.set(actor.color ?? '#ff8c38');
+        rec.light.intensity = (actor.intensity ?? 3.2) * mult;
+        rec.light.distance = Math.max(60, actor.range ?? 640);
+        rec.light.position.set(actor.worldX, actor.worldY, pz);
+      }
+
+      if (isVisible && count < 8) {
+        this.shaderPointPositions[count].set(actor.worldX, actor.worldY, pz);
+        this.tmpPointColor.set(actor.color ?? '#ff8c38');
+        const strength = (actor.intensity ?? 3.2) * mult * 0.42;
+        this.shaderPointColors[count].copy(this.tmpPointColor).multiplyScalar(strength);
+        this.shaderPointRanges[count] = Math.max(60, actor.range ?? 640);
+        count++;
+      }
+    }
+
+    const pushToMat = (mat: THREE.ShaderMaterial | undefined) => {
+      if (!mat || !mat.uniforms.uPointLightCount) return;
+      mat.uniforms.uPointLightCount.value = count;
+      const posArr = mat.uniforms.uPointLightPositions.value as THREE.Vector3[];
+      const colArr = mat.uniforms.uPointLightColors.value as THREE.Color[];
+      const rangeArr = mat.uniforms.uPointLightRanges.value as Float32Array;
+      for (let i = 0; i < count; i++) {
+        posArr[i].copy(this.shaderPointPositions[i]);
+        colArr[i].copy(this.shaderPointColors[i]);
+        rangeArr[i] = this.shaderPointRanges[i];
+      }
+    };
+
+    pushToMat(this.groundResult?.material);
+    pushToMat(this.cliffResult?.material);
+    pushToMat(this.waterResult?.material);
+  }
+
+  private emitSelectedActor(): void {
+    const rec = this.engineActorRecords.find((r) => r.actor.id === this.selectedActorId);
+    this.onSelectedActorChange?.(rec ? { ...rec.actor } : null);
+  }
+
+  public addEngineActor(
+    presetId: EngineActorPresetId,
+    worldX?: number,
+    worldY?: number
+  ): EngineActor {
+    const rawX = worldX ?? this.targetX;
+    const rawY = worldY ?? this.targetY;
+    const snap = this.translationSnap;
+    const px = snap > 0 ? Math.round(rawX / snap) * snap : rawX;
+    const py = snap > 0 ? Math.round(rawY / snap) * snap : rawY;
+
+    const actor = createEngineActorFromPreset(presetId, px, py);
+    this.mountEngineActorRecord(actor);
+    this.selectEngineActor(actor.id);
+    this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+    this.emitOutlinerNodes();
+    this.requestRender();
+    return { ...actor };
+  }
+
+  private mountEngineActorRecord(actor: EngineActor): void {
+    const gizmo = createActorEditorGizmo(actor);
+    const groundZ = sampleTerrainWorldZ(this.currentMap, actor.worldX, actor.worldY);
+    gizmo.position.set(actor.worldX, actor.worldY, groundZ + actor.heightOffsetZ);
+    if (actor.kind === 'player_spawn') {
+      gizmo.rotation.set(0, 0, THREE.MathUtils.degToRad(actor.facingDeg ?? 90));
+    }
+    gizmo.visible = !this.hiddenActorIds.has(actor.id);
+    this.engineActorGizmosGroup.add(gizmo);
+
+    let light: THREE.PointLight | null = null;
+    if (actor.kind === 'point_light') {
+      light = new THREE.PointLight(
+        actor.color ?? '#ff8c38',
+        actor.intensity ?? 3.2,
+        actor.range ?? 640,
+        1.5
+      );
+      light.position.set(actor.worldX, actor.worldY, groundZ + actor.heightOffsetZ);
+      light.visible = actor.enabled && !this.hiddenActorIds.has(actor.id);
+      this.engineActorLightsGroup.add(light);
+    }
+
+    this.engineActorRecords.push({
+      actor: { ...actor },
+      gizmo,
+      light,
+      seed: Math.abs(actor.worldX * 0.013 + actor.worldY * 0.029) + 1.1,
+      emitterAccum: 0,
+    });
+  }
+
+  public loadEngineActors(actors: EngineActor[]): void {
+    this.selectEngineActor(null);
+    for (const rec of this.engineActorRecords) {
+      this.engineActorGizmosGroup.remove(rec.gizmo);
+      disposeObject3DResources(rec.gizmo);
+      if (rec.light) {
+        this.engineActorLightsGroup.remove(rec.light);
+        rec.light.dispose();
+      }
+    }
+    this.engineActorRecords = [];
+    this.hiddenActorIds.clear();
+    this.insideTriggerIds.clear();
+    this.firedOnceTriggerIds.clear();
+
+    for (const a of actors) {
+      this.mountEngineActorRecord(a);
+    }
+    this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+    this.emitOutlinerNodes();
+    this.requestRender();
+  }
+
+  public exportEngineActors(): EngineActor[] {
+    return this.engineActorRecords.map((r) => ({ ...r.actor }));
+  }
+
+  public selectEngineActor(id: string | null): void {
+    if (id && this.selectedPlacedId) {
+      this.selectedPlacedId = null;
+      this.emitSelectedPlacedObject();
+    }
+    this.selectedActorId = id;
+    const rec = this.engineActorRecords.find((r) => r.actor.id === id) ?? null;
+    if (!rec) {
+      this.selectedActorId = null;
+      if (!this.selectedPlacedId) {
+        this.transformControls.detach();
+        this.transformControls.enabled = false;
+        this.transformControls.getHelper().visible = false;
+        this.selectionFeedback.update(null);
+      }
+      this.emitSelectedActor();
+      this.requestRender();
+      return;
+    }
+
+    const mode: GizmoTransformMode =
+      rec.actor.kind === 'player_spawn' && this.editorSettings.gizmoMode === 'rotate'
+        ? 'rotate'
+        : 'translate';
+    this.transformControls.setMode(mode);
+    this.transformControls.attach(rec.gizmo);
+    this.transformControls.enabled = true;
+    this.transformControls.getHelper().visible = true;
+    this.selectionFeedback.update(rec.gizmo);
+    this.emitSelectedActor();
+    this.requestRender();
+  }
+
+  public updateEngineActor(id: string, patch: Partial<EngineActor>): void {
+    const idx = this.engineActorRecords.findIndex((r) => r.actor.id === id);
+    if (idx < 0) return;
+    const prev = this.engineActorRecords[idx];
+    const next: EngineActor = { ...prev.actor, ...patch };
+    prev.actor = next;
+
+    const groundZ = sampleTerrainWorldZ(this.currentMap, next.worldX, next.worldY);
+    const visualShapeChanged =
+      patch.color !== undefined ||
+      patch.range !== undefined ||
+      patch.radius !== undefined ||
+      patch.action !== undefined ||
+      patch.element !== undefined;
+
+    if (visualShapeChanged) {
+      const wasSelected = this.selectedActorId === id;
+      if (wasSelected) {
+        this.transformControls.detach();
+      }
+      this.engineActorGizmosGroup.remove(prev.gizmo);
+      disposeObject3DResources(prev.gizmo);
+      const nextGizmo = createActorEditorGizmo(next);
+      prev.gizmo = nextGizmo;
+      this.engineActorGizmosGroup.add(nextGizmo);
+      if (wasSelected) {
+        this.transformControls.attach(nextGizmo);
+        this.selectionFeedback.update(nextGizmo);
+      }
+    }
+
+    prev.gizmo.position.set(next.worldX, next.worldY, groundZ + next.heightOffsetZ);
+    if (next.kind === 'player_spawn') {
+      prev.gizmo.rotation.set(0, 0, THREE.MathUtils.degToRad(next.facingDeg ?? 90));
+    }
+    this.selectionFeedback.update(
+      this.selectedActorId === id ? prev.gizmo : this.getSelectedPlacedRecord()?.object ?? null
+    );
+    this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+    this.emitSelectedActor();
+    this.emitOutlinerNodes();
+    this.requestRender();
+  }
+
+  public deleteSelectedEngineActor(): void {
+    const idx = this.engineActorRecords.findIndex((r) => r.actor.id === this.selectedActorId);
+    if (idx < 0) return;
+    const [rec] = this.engineActorRecords.splice(idx, 1);
+    this.hiddenActorIds.delete(rec.actor.id);
+    this.transformControls.detach();
+    this.transformControls.enabled = false;
+    this.transformControls.getHelper().visible = false;
+    this.selectionFeedback.update(null);
+    this.engineActorGizmosGroup.remove(rec.gizmo);
+    disposeObject3DResources(rec.gizmo);
+    if (rec.light) {
+      this.engineActorLightsGroup.remove(rec.light);
+      rec.light.dispose();
+    }
+    this.selectedActorId = null;
+    this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+    this.emitSelectedActor();
+    this.emitOutlinerNodes();
+    this.requestRender();
+  }
+
+  public duplicateSelectedEngineActor(): EngineActor | null {
+    const src = this.engineActorRecords.find((r) => r.actor.id === this.selectedActorId);
+    if (!src) return null;
+    const clone: EngineActor = {
+      ...src.actor,
+      id: `actor_${Date.now().toString(36)}_${Math.floor(Math.random() * 10000)}`,
+      name: `${src.actor.name} (Copia)`,
+      worldX: src.actor.worldX + 96,
+      worldY: src.actor.worldY + 96,
+    };
+    this.mountEngineActorRecord(clone);
+    this.selectEngineActor(clone.id);
+    this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+    this.emitOutlinerNodes();
+    this.requestRender();
+    return { ...clone };
+  }
+
+  public testTriggerActor(id: string): void {
+    const rec = this.engineActorRecords.find((r) => r.actor.id === id);
+    if (!rec) return;
+    this.executeTriggerEffects(rec.actor);
+  }
+
+  private executeTriggerEffects(actor: EngineActor): void {
+    const worldZ = sampleTerrainWorldZ(this.currentMap, actor.worldX, actor.worldY);
+    if (actor.action === 'spawn_vfx') {
+      this.worldVfxEngine.triggerWorldSpell(
+        actor.worldX,
+        actor.worldY,
+        worldZ,
+        actor.vfxElement ?? 'Fuego'
+      );
+      this.requestRender();
+    } else if (actor.action === 'heal_party') {
+      this.worldVfxEngine.triggerWorldSpell(actor.worldX, actor.worldY, worldZ, 'Planta');
+      this.requestRender();
+    } else if (actor.action === 'teleport') {
+      this.worldVfxEngine.triggerWorldSpell(actor.worldX, actor.worldY, worldZ, 'Volador');
+      this.requestRender();
+    }
+    this.onTriggerAction?.({ ...actor });
+  }
+
+  public exportScenePackage(name: string): string {
+    return serializeEngineSceneDocument({
+      name,
+      environment: this.envSettings,
+      shadingMode: this.viewportShadingMode,
+      terrain: this.currentMap,
+      props: this.exportPlacedProps(),
+      actors: this.exportEngineActors(),
+    });
+  }
+
+  public async loadScenePackage(doc: EngineSceneDocument): Promise<void> {
+    this.viewportShadingMode = doc.shadingMode ?? 'lit';
+    this.setEnvironmentSettings(doc.environment);
+    await this.setMap(doc.terrain, {
+      showGrid: this.currentShowGrid,
+      wireframe: this.currentWireframe,
+      textureTable: this.currentTextureTable,
+      extras: null,
+      frameCamera: true,
+    });
+    this.loadPlacedProps(doc.props);
+    this.loadEngineActors(doc.actors ?? []);
+    this.emitOutlinerNodes();
+  }
+
   private snapCameraToGameMode(): void {
-    if (!this.gameStateSnapshot) return;
     if (this.appMode === 'title') {
       this.targetX = 0;
       this.targetY = -120;
       this.cameraDistance = 1350;
       this.cameraPitchDeg = 38;
       this.cameraYawDeg = 0;
-    } else if (this.appMode === 'playing' || this.appMode === 'paused') {
+      this.syncDesiredCameraToCurrent();
+      this.updateCameraTransform();
+      return;
+    }
+    if (this.activeTemplateId === 'zelda_arpg' && this.zeldaState) {
+      this.targetX = this.zeldaState.playerX;
+      this.targetY = this.zeldaState.playerY + 24;
+      this.cameraDistance = 1040;
+      this.cameraPitchDeg = 52;
+      this.cameraYawDeg = 0;
+      this.syncDesiredCameraToCurrent();
+      this.updateCameraTransform();
+      return;
+    }
+    if (this.activeTemplateId === 'fps_arena' && this.fpsState) {
+      const groundZ = sampleTerrainWorldZ(this.currentMap, this.fpsState.playerX, this.fpsState.playerY);
+      const eyeZ = groundZ + 78 + this.fpsState.playerZOffset;
+      const cp = Math.cos(this.fpsState.pitchRad);
+      const dirX = Math.sin(this.fpsState.yawRad) * cp;
+      const dirY = Math.cos(this.fpsState.yawRad) * cp;
+      const dirZ = Math.sin(this.fpsState.pitchRad);
+      this.targetX = this.fpsState.playerX;
+      this.targetY = this.fpsState.playerY;
+      this.camera.position.set(this.fpsState.playerX, this.fpsState.playerY, eyeZ);
+      this.camera.lookAt(
+        this.fpsState.playerX + dirX * 140,
+        this.fpsState.playerY + dirY * 140,
+        eyeZ + dirZ * 140
+      );
+      this.camera.updateMatrixWorld();
+      this.updateSunRigPosition();
+      return;
+    }
+    if (!this.gameStateSnapshot) return;
+    if (this.appMode === 'playing' || this.appMode === 'paused') {
       this.targetX = this.gameStateSnapshot.player.worldX;
       this.targetY = this.gameStateSnapshot.player.worldY + 40;
       this.cameraDistance = this.playZoomDistance;
@@ -485,6 +1431,180 @@ export class TerrainSceneController {
     this.desiredCameraYawDeg = this.cameraYawDeg;
   }
 
+  private syncCameraProjectionForMode(): void {
+    const isFpsPlay = this.appMode === 'playing' && this.activeTemplateId === 'fps_arena';
+    const nextFov = isFpsPlay ? 68 : 45;
+    const nextNear = isFpsPlay ? 1.5 : 20;
+    const nextFar = isFpsPlay ? 18000 : 26000;
+    if (
+      this.camera.fov !== nextFov ||
+      this.camera.near !== nextNear ||
+      this.camera.far !== nextFar
+    ) {
+      this.camera.fov = nextFov;
+      this.camera.near = nextNear;
+      this.camera.far = nextFar;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  public setActiveTemplateMode(
+    templateId: GameTemplateId,
+    options?: {
+      zeldaBundle?: ZeldaWorldBundle;
+      zeldaState?: ZeldaState;
+      fpsBundle?: FpsWorldBundle;
+      fpsState?: FpsState;
+    }
+  ): void {
+    this.activeTemplateId = templateId;
+    this.zeldaAttackQueued = false;
+    this.zeldaDashQueued = false;
+    this.zeldaArcaneQueued = false;
+    this.zeldaShieldTouchHeld = false;
+    this.fpsJumpQueued = false;
+    this.fpsReloadQueued = false;
+    this.fpsSwitchWeaponQueued = undefined;
+    this.fpsFireHeld = false;
+    this.fpsTouchFireHeld = false;
+    this.fpsDragLookActive = false;
+    this.fpsLookDeltaYaw = 0;
+    this.fpsLookDeltaPitch = 0;
+    this.zeldaShakeTimer = 0;
+
+    if (templateId === 'pokemon_rpg') {
+      this.exitFpsPointerLock();
+      this.zeldaBundle = null;
+      this.zeldaState = null;
+      this.fpsBundle = null;
+      this.fpsState = null;
+      this.templateActionLayer.clearAll();
+      this.templateActionLayer.worldGroup.visible = false;
+      this.templateActionLayer.fpsViewmodelGroup.visible = false;
+      this.gameWorldLayer.group.visible = this.appMode !== 'editor';
+    } else if (templateId === 'zelda_arpg') {
+      this.exitFpsPointerLock();
+      this.fpsBundle = null;
+      this.fpsState = null;
+      if (options?.zeldaBundle) this.zeldaBundle = options.zeldaBundle;
+      if (options?.zeldaState) this.zeldaState = options.zeldaState;
+      this.lastZeldaVfxSeq = this.zeldaState?.vfxCue?.seq ?? 0;
+      this.editorPreviewMapId = null;
+      this.placedPropsGroup.visible = true;
+      this.gameWorldLayer.group.visible = false;
+      this.templateActionLayer.worldGroup.visible = this.appMode !== 'editor';
+      this.templateActionLayer.fpsViewmodelGroup.visible = false;
+      this.templateActionLayer.setShadowsEnabled(
+        !this.isSoftwareGl && this.envSettings.shadowsEnabled
+      );
+      if (this.zeldaState && this.appMode !== 'editor') {
+        this.templateActionLayer.syncZelda(this.zeldaState, this.currentMap, 0);
+      }
+    } else if (templateId === 'fps_arena') {
+      this.zeldaBundle = null;
+      this.zeldaState = null;
+      if (options?.fpsBundle) this.fpsBundle = options.fpsBundle;
+      if (options?.fpsState) this.fpsState = options.fpsState;
+      this.lastFpsVfxSeq = this.fpsState?.vfxCue?.seq ?? 0;
+      this.editorPreviewMapId = null;
+      this.placedPropsGroup.visible = true;
+      this.gameWorldLayer.group.visible = false;
+      this.templateActionLayer.worldGroup.visible = this.appMode !== 'editor';
+      this.templateActionLayer.fpsViewmodelGroup.visible = this.appMode === 'playing';
+      this.templateActionLayer.setShadowsEnabled(
+        !this.isSoftwareGl && this.envSettings.shadowsEnabled
+      );
+      if (this.fpsState && this.appMode !== 'editor') {
+        this.templateActionLayer.syncFps(this.fpsState, this.currentMap, 0, false);
+      }
+    }
+
+    this.syncCameraProjectionForMode();
+    if (this.appMode !== 'editor') {
+      this.snapCameraToGameMode();
+    }
+    this.requestRender();
+  }
+
+  public triggerTemplateAction(
+    action:
+      | 'zelda_attack'
+      | 'zelda_dash'
+      | 'zelda_arcane'
+      | 'zelda_shield_down'
+      | 'zelda_shield_up'
+      | 'fps_fire_down'
+      | 'fps_fire_up'
+      | 'fps_jump'
+      | 'fps_reload'
+      | 'fps_weapon_pulse'
+      | 'fps_weapon_plasma'
+  ): void {
+    switch (action) {
+      case 'zelda_attack':
+        this.zeldaAttackQueued = true;
+        break;
+      case 'zelda_dash':
+        this.zeldaDashQueued = true;
+        break;
+      case 'zelda_arcane':
+        this.zeldaArcaneQueued = true;
+        break;
+      case 'zelda_shield_down':
+        this.zeldaShieldTouchHeld = true;
+        break;
+      case 'zelda_shield_up':
+        this.zeldaShieldTouchHeld = false;
+        break;
+      case 'fps_fire_down':
+        this.fpsTouchFireHeld = true;
+        break;
+      case 'fps_fire_up':
+        this.fpsTouchFireHeld = false;
+        break;
+      case 'fps_jump':
+        this.fpsJumpQueued = true;
+        break;
+      case 'fps_reload':
+        this.fpsReloadQueued = true;
+        break;
+      case 'fps_weapon_pulse':
+        this.fpsSwitchWeaponQueued = 'pulse_rifle';
+        break;
+      case 'fps_weapon_plasma':
+        this.fpsSwitchWeaponQueued = 'plasma_cannon';
+        break;
+    }
+    this.requestRender();
+  }
+
+  public requestFpsPointerLock(): void {
+    if (this.appMode !== 'playing' || this.activeTemplateId !== 'fps_arena') return;
+    try {
+      const dom = this.renderer.domElement;
+      const res = dom.requestPointerLock?.() as unknown;
+      if (res && typeof (res as Promise<void>).catch === 'function') {
+        (res as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // Ignore sandboxed pointer lock failures; drag-look and keyboard look remain available.
+    }
+  }
+
+  public exitFpsPointerLock(): void {
+    try {
+      if (typeof document !== 'undefined' && document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    } catch {
+      // Ignore exit lock error
+    }
+    if (this.fpsPointerLocked) {
+      this.fpsPointerLocked = false;
+      this.onPointerLockChange?.(false);
+    }
+  }
+
   public setAppMode(mode: AppScreenMode): void {
     const prevMode = this.appMode;
     this.appMode = mode;
@@ -493,14 +1613,36 @@ export class TerrainSceneController {
     this.virtualJoyY = 0;
     this.isPanning = false;
     this.isOrbitingBattle = false;
+    this.fpsFireHeld = false;
+    this.fpsTouchFireHeld = false;
+    this.fpsDragLookActive = false;
+    this.zeldaShieldTouchHeld = false;
     this.activeTouchPointers.clear();
     this.lastPinchDist = null;
     this.touchOrbitActive = false;
     this.hadMultiTouch = false;
 
     const isEditor = mode === 'editor';
-    this.placedPropsGroup.visible = isEditor;
+    if (isEditor || mode === 'title' || this.activeTemplateId !== 'fps_arena') {
+      this.exitFpsPointerLock();
+    }
+
+    this.placedPropsGroup.visible =
+      isEditor || this.editorPreviewMapId === null || this.activeTemplateId !== 'pokemon_rpg';
     this.brushCursor.group.visible = isEditor;
+    this.engineActorGizmosGroup.visible = isEditor;
+    this.engineActorsGroup.visible = !this.isBattleActive;
+    this.worldVfxEngine.group.visible = !this.isBattleActive;
+    this.gameWorldLayer.group.visible = !isEditor && this.activeTemplateId === 'pokemon_rpg';
+    this.templateActionLayer.worldGroup.visible = !isEditor && this.activeTemplateId !== 'pokemon_rpg';
+    this.templateActionLayer.fpsViewmodelGroup.visible =
+      mode === 'playing' && this.activeTemplateId === 'fps_arena';
+    this.syncCameraProjectionForMode();
+
+    if (!isEditor) {
+      this.insideTriggerIds.clear();
+      this.firedOnceTriggerIds.clear();
+    }
 
     if (isEditor && this.isBattleActive) {
       this.isBattleActive = false;
@@ -519,10 +1661,11 @@ export class TerrainSceneController {
     );
     if (!isEditor) {
       this.selectPlacedObject(null);
-      if (this.gameStateSnapshot) {
+      this.selectEngineActor(null);
+      if (this.activeTemplateId === 'pokemon_rpg' && this.gameStateSnapshot) {
         this.setGameStateSnapshot(this.gameStateSnapshot);
       }
-      if (!this.isBattleActive && (prevMode === 'editor' || mode === 'title' || prevMode === 'title')) {
+      if (!this.isBattleActive && (prevMode === 'editor' || mode === 'title' || prevMode === 'title' || mode === 'playing')) {
         this.cameraYawDeg = 0;
         this.snapCameraToGameMode();
       }
@@ -558,6 +1701,38 @@ export class TerrainSceneController {
     this.desiredCameraPitchDeg = 42;
     this.desiredCameraYawDeg = -20;
     this.requestRender();
+  }
+
+  public setVfxQualityPreset(preset: VfxQualityPreset): VfxPerformanceProfile {
+    const profile = this.battleArenaLayer.setVfxQualityPreset(preset, this.isSoftwareGl);
+    this.worldVfxEngine.setQualityPreset(preset, this.isSoftwareGl);
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, profile.pixelRatioCap)
+    );
+    this.applyEnvironmentToScene();
+    this.onVfxHudState?.({
+      flash: { ...this.battleArenaLayer.getVfxScreenFlash() },
+      reaction: this.battleArenaLayer.getReactionBanner(),
+      metrics: this.battleArenaLayer.getVfxMetrics(),
+    });
+    this.requestRender();
+    return profile;
+  }
+
+  public getVfxProfile(): VfxPerformanceProfile {
+    return this.battleArenaLayer.vfxEngine.getProfile();
+  }
+
+  public applyHiveVfxOverride(
+    override: CustomHiveVfxOverride | null,
+    role: 'projectile' | 'impact' | 'aura'
+  ): void {
+    this.battleArenaLayer.applyCustomHiveOverride(override, role);
+    this.requestRender();
+  }
+
+  public getVfxEngine(): VfxEngine {
+    return this.battleArenaLayer.vfxEngine;
   }
 
   public setGameStateSnapshot(state: GameState): void {
@@ -609,12 +1784,21 @@ export class TerrainSceneController {
       this.fadeTargetAlpha = 0;
       this.lastSelectedBattleUnitId = null;
       this.cameraShakeAmount = 0;
+      this.hitStopTimer = 0;
+      this.cameraPunchOffset = 0;
+      this.lastVfxHudSig = '';
+      this.fadeMaterial?.color.set('#1a2533');
       this.battleArenaLayer.clearArenaMeshes();
       this.battleArenaLayer.group.visible = false;
       this.cameraYawDeg = 0;
       this.desiredCameraYawDeg = 0;
       this.onBattleProjectedMarkers?.([]);
       this.onBattleTileHover?.(null);
+      this.onVfxHudState?.({
+        flash: { color: '#ffffff', opacity: 0 },
+        reaction: null,
+        metrics: this.battleArenaLayer.getVfxMetrics(),
+      });
 
       this.restoreExplorationWorld(state.player.mapId);
       if (this.appMode !== 'editor') {
@@ -649,8 +1833,9 @@ export class TerrainSceneController {
   private updateCameraTransform(shakeX = 0, shakeY = 0): void {
     const pitchRad = THREE.MathUtils.degToRad(this.cameraPitchDeg);
     const yawRad = THREE.MathUtils.degToRad(this.cameraYawDeg);
-    const horizDist = Math.cos(pitchRad) * this.cameraDistance;
-    const vertDist = Math.sin(pitchRad) * this.cameraDistance;
+    const effectiveDist = Math.max(420, this.cameraDistance - this.cameraPunchOffset * 155);
+    const horizDist = Math.cos(pitchRad) * effectiveDist;
+    const vertDist = Math.sin(pitchRad) * effectiveDist;
 
     const offsetX = Math.sin(yawRad) * horizDist;
     const offsetY = -Math.cos(yawRad) * horizDist;
@@ -662,6 +1847,7 @@ export class TerrainSceneController {
     );
     this.camera.lookAt(this.targetX + shakeX, this.targetY + shakeY, 0);
     this.camera.updateMatrixWorld();
+    this.updateSunRigPosition();
   }
 
   private rebuildOverlay(): void {
@@ -730,10 +1916,12 @@ export class TerrainSceneController {
       this.scene.remove(this.gameWorldLayer.group);
     }
 
-    // Hide editor helpers / placed props
+    // Hide editor helpers / placed props / world actors during battle dome
     this.placedPropsGroup.visible = false;
     this.brushCursor.group.visible = false;
     this.selectionFeedback.group.visible = false;
+    this.engineActorsGroup.visible = false;
+    this.worldVfxEngine.group.visible = false;
 
     // Unload W3X overlay and exploration terrain meshes + GPU procedural texture caches
     if (this.overlayResult) {
@@ -750,9 +1938,12 @@ export class TerrainSceneController {
     this.explorationUnloadedForBattle = false;
 
     const isEditor = this.appMode === 'editor';
-    this.placedPropsGroup.visible = isEditor;
+    this.placedPropsGroup.visible = isEditor || this.editorPreviewMapId === null;
     this.brushCursor.group.visible = isEditor;
     this.selectionFeedback.group.visible = isEditor;
+    this.engineActorsGroup.visible = true;
+    this.engineActorGizmosGroup.visible = isEditor;
+    this.worldVfxEngine.group.visible = true;
 
     if (this.gameWorldLayer.group.parent !== this.scene) {
       this.scene.add(this.gameWorldLayer.group);
@@ -937,6 +2128,8 @@ export class TerrainSceneController {
     for (const chunk of this.waterResult.chunks) {
       this.scene.add(chunk.mesh);
     }
+    this.applyEnvironmentToScene();
+    this.emitOutlinerNodes();
   }
 
   public async setMap(
@@ -987,9 +2180,19 @@ export class TerrainSceneController {
       rec.worldZ = sampleTerrainWorldZ(this.currentMap, rec.worldX, rec.worldY);
       rec.object.position.z = rec.worldZ;
     }
+    for (const rec of this.engineActorRecords) {
+      const gz = sampleTerrainWorldZ(this.currentMap, rec.actor.worldX, rec.actor.worldY);
+      rec.gizmo.position.z = gz + rec.actor.heightOffsetZ;
+      if (rec.light) {
+        rec.light.position.z = gz + rec.actor.heightOffsetZ;
+      }
+    }
     const sel = this.getSelectedPlacedRecord();
     if (sel) {
       this.selectionFeedback.update(sel.object);
+    } else if (this.selectedActorId) {
+      const aRec = this.engineActorRecords.find((r) => r.actor.id === this.selectedActorId);
+      if (aRec) this.selectionFeedback.update(aRec.gizmo);
     }
     this.brushCursor.update(this.currentMap, this.hoverVx, this.hoverVy, this.editorSettings);
     this.emitHoverInfo();
@@ -1087,6 +2290,10 @@ export class TerrainSceneController {
         });
       }
     }
+    this.hiddenPlacedIds.clear();
+    const shadowsActive = !this.isSoftwareGl && this.envSettings.shadowsEnabled;
+    applyShadowFlags(this.placedPropsGroup, shadowsActive, shadowsActive);
+    this.emitOutlinerNodes();
     this.requestRender();
   }
 
@@ -1110,6 +2317,180 @@ export class TerrainSceneController {
       });
     }
     return out;
+  }
+
+  public addPlacedPropProgrammatic(p: MapPropPlacement): void {
+    const id = `placed_${++this.placedCounter}`;
+    const player = p.player ?? 0;
+    const worldZ = sampleTerrainWorldZ(this.currentMap, p.worldX, p.worldY);
+    const rotationZ = THREE.MathUtils.degToRad(p.rotationDeg);
+    const baseScale = p.scale || 1;
+    const [sx, sy, sz] = p.scaleXYZ ?? [baseScale, baseScale, baseScale];
+
+    if (p.slotName) {
+      const inst = this.modelRegistry.instantiateSlotObject(p.slotName, { player });
+      const def = this.modelRegistry.getSlotDefinition(p.slotName);
+      inst.object.position.set(p.worldX, p.worldY, worldZ);
+      inst.object.rotation.set(0, 0, rotationZ);
+      inst.object.scale.set(sx, sy, sz);
+      inst.object.userData.placedObjectId = id;
+      this.placedPropsGroup.add(inst.object);
+      this.placedObjectRecords.push({
+        id,
+        label: def.etiqueta ?? p.slotName,
+        slotName: p.slotName,
+        customName: null,
+        proceduralId: null,
+        categoria: inst.categoria,
+        source: inst.source,
+        player,
+        worldX: p.worldX,
+        worldY: p.worldY,
+        worldZ,
+        rotationZ,
+        scale: [sx, sy, sz],
+        object: inst.object,
+        disposables: inst.disposables,
+      });
+    } else {
+      const customName = p.customName ?? null;
+      const proceduralId = p.proceduralId ?? null;
+      let propObj = proceduralId ? createProceduralPropMesh(proceduralId) : createProceduralPropMesh('human_house');
+      propObj.position.set(p.worldX, p.worldY, worldZ);
+      propObj.rotation.set(0, 0, rotationZ);
+      propObj.scale.set(sx, sy, sz);
+      propObj.userData.placedObjectId = id;
+      this.placedPropsGroup.add(propObj);
+      this.placedObjectRecords.push({
+        id,
+        label: customName ?? proceduralId ?? 'Prop',
+        slotName: null,
+        customName,
+        proceduralId,
+        categoria: 'prop',
+        source: 'generado',
+        player,
+        worldX: p.worldX,
+        worldY: p.worldY,
+        worldZ,
+        rotationZ,
+        scale: [sx, sy, sz],
+        object: propObj,
+        disposables: [{ dispose: () => disposeObject3DResources(propObj) }],
+      });
+    }
+    const shadowsActive = !this.isSoftwareGl && this.envSettings.shadowsEnabled;
+    applyShadowFlags(this.placedPropsGroup, shadowsActive, shadowsActive);
+    this.emitOutlinerNodes();
+    this.requestRender();
+  }
+
+  public editPropsMatching(match: string, patch: { scale?: number; rotationDeg?: number }): number {
+    const q = match.toLowerCase();
+    let count = 0;
+    for (const rec of this.placedObjectRecords) {
+      if (
+        q === 'all' ||
+        rec.id.toLowerCase().includes(q) ||
+        rec.label.toLowerCase().includes(q) ||
+        (rec.slotName && rec.slotName.toLowerCase().includes(q)) ||
+        (rec.proceduralId && rec.proceduralId.toLowerCase().includes(q))
+      ) {
+        if (Number.isFinite(patch.scale)) {
+          const s = patch.scale as number;
+          rec.scale = [s, s, s];
+          rec.object.scale.set(s, s, s);
+        }
+        if (Number.isFinite(patch.rotationDeg)) {
+          rec.rotationZ = THREE.MathUtils.degToRad(patch.rotationDeg as number);
+          rec.object.rotation.set(0, 0, rec.rotationZ);
+        }
+        count++;
+      }
+    }
+    if (count > 0) {
+      this.emitOutlinerNodes();
+      this.requestRender();
+    }
+    return count;
+  }
+
+  public deletePropsMatching(match: string): number {
+    const q = match.toLowerCase();
+    const toRemove = this.placedObjectRecords.filter(
+      (rec) =>
+        q === 'all' ||
+        rec.id.toLowerCase().includes(q) ||
+        rec.label.toLowerCase().includes(q) ||
+        (rec.slotName && rec.slotName.toLowerCase().includes(q)) ||
+        (rec.proceduralId && rec.proceduralId.toLowerCase().includes(q))
+    );
+    if (toRemove.length === 0) return 0;
+    const removeIds = new Set(toRemove.map((r) => r.id));
+    if (this.selectedPlacedId && removeIds.has(this.selectedPlacedId)) {
+      this.selectPlacedObject(null);
+    }
+    this.placedObjectRecords = this.placedObjectRecords.filter((rec) => {
+      if (removeIds.has(rec.id)) {
+        this.placedPropsGroup.remove(rec.object);
+        for (const d of rec.disposables) d.dispose();
+        return false;
+      }
+      return true;
+    });
+    this.emitOutlinerNodes();
+    this.requestRender();
+    return toRemove.length;
+  }
+
+  public editActorsMatching(match: string, patch: Partial<EngineActor>): number {
+    const q = match.toLowerCase();
+    let count = 0;
+    for (const rec of this.engineActorRecords) {
+      if (
+        q === 'all' ||
+        rec.actor.id.toLowerCase().includes(q) ||
+        rec.actor.name.toLowerCase().includes(q) ||
+        rec.actor.kind.toLowerCase().includes(q)
+      ) {
+        this.updateEngineActor(rec.actor.id, patch);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  public deleteActorsMatching(match: string): number {
+    const q = match.toLowerCase();
+    const toRemove = this.engineActorRecords.filter(
+      (rec) =>
+        q === 'all' ||
+        rec.actor.id.toLowerCase().includes(q) ||
+        rec.actor.name.toLowerCase().includes(q) ||
+        rec.actor.kind.toLowerCase().includes(q)
+    );
+    if (toRemove.length === 0) return 0;
+    const removeIds = new Set(toRemove.map((r) => r.actor.id));
+    for (const rid of removeIds) {
+      const idx = this.engineActorRecords.findIndex((r) => r.actor.id === rid);
+      if (idx >= 0) {
+        const [rec] = this.engineActorRecords.splice(idx, 1);
+        this.hiddenActorIds.delete(rec.actor.id);
+        if (this.selectedActorId === rec.actor.id) {
+          this.selectEngineActor(null);
+        }
+        this.engineActorGizmosGroup.remove(rec.gizmo);
+        disposeObject3DResources(rec.gizmo);
+        if (rec.light) {
+          this.engineActorLightsGroup.remove(rec.light);
+          rec.light.dispose();
+        }
+      }
+    }
+    this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+    this.emitOutlinerNodes();
+    this.requestRender();
+    return toRemove.length;
   }
 
   public getSelectedPropTemplateId(): string {
@@ -1159,12 +2540,28 @@ export class TerrainSceneController {
   private isGizmoAllowedInCurrentCategory(): boolean {
     return (
       this.editorSettings.category === 'props' ||
+      this.editorSettings.category === 'actors' ||
       this.editorSettings.category === 'navigate'
     );
   }
 
   private syncSelectionGizmoVisibility(rec: PlacedObjectRecord | null): void {
     if (!rec) {
+      if (this.selectedActorId) {
+        const aRec = this.engineActorRecords.find((r) => r.actor.id === this.selectedActorId);
+        if (aRec && this.isGizmoAllowedInCurrentCategory()) {
+          const mode: GizmoTransformMode =
+            aRec.actor.kind === 'player_spawn' && this.editorSettings.gizmoMode === 'rotate'
+              ? 'rotate'
+              : 'translate';
+          this.transformControls.setMode(mode);
+          this.transformControls.attach(aRec.gizmo);
+          this.transformControls.enabled = true;
+          this.transformControls.getHelper().visible = true;
+          this.selectionFeedback.update(aRec.gizmo);
+          return;
+        }
+      }
       this.transformControls.detach();
       this.transformControls.enabled = false;
       this.transformControls.getHelper().visible = false;
@@ -1211,6 +2608,24 @@ export class TerrainSceneController {
   }
 
   private handleGizmoObjectChange(): void {
+    if (this.selectedActorId) {
+      const aRec = this.engineActorRecords.find((r) => r.actor.id === this.selectedActorId);
+      if (aRec) {
+        aRec.actor.worldX = aRec.gizmo.position.x;
+        aRec.actor.worldY = aRec.gizmo.position.y;
+        const gz = sampleTerrainWorldZ(this.currentMap, aRec.actor.worldX, aRec.actor.worldY);
+        aRec.actor.heightOffsetZ = Math.max(-200, Math.round(aRec.gizmo.position.z - gz));
+        if (aRec.actor.kind === 'player_spawn') {
+          aRec.actor.facingDeg = Math.round(THREE.MathUtils.radToDeg(aRec.gizmo.rotation.z));
+        }
+        this.selectionFeedback.update(aRec.gizmo);
+        this.syncPointLightsToShaders((performance.now() - this.animStartTime) * 0.001);
+        this.emitSelectedActor();
+        this.requestRender();
+        return;
+      }
+    }
+
     const rec = this.getSelectedPlacedRecord();
     if (!rec) return;
 
@@ -1231,6 +2646,10 @@ export class TerrainSceneController {
   }
 
   public selectPlacedObject(id: string | null): void {
+    if (id && this.selectedActorId) {
+      this.selectedActorId = null;
+      this.emitSelectedActor();
+    }
     this.selectedPlacedId = id;
     const rec = this.getSelectedPlacedRecord();
     if (!rec) {
@@ -1292,11 +2711,87 @@ export class TerrainSceneController {
     this.requestRender();
   }
 
+  public updateSelectedPlacedObjectPosition(pos: {
+    worldX: number;
+    worldY: number;
+    worldZ: number;
+  }): void {
+    const rec = this.getSelectedPlacedRecord();
+    if (!rec) return;
+    rec.worldX = pos.worldX;
+    rec.worldY = pos.worldY;
+    rec.worldZ = pos.worldZ;
+    rec.object.position.set(pos.worldX, pos.worldY, pos.worldZ);
+    this.selectionFeedback.update(rec.object);
+    this.emitSelectedPlacedObject();
+    this.emitOutlinerNodes();
+    this.requestRender();
+  }
+
+  public duplicateSelectedPlacedObject(): PlacedObjectSummary | null {
+    const src = this.getSelectedPlacedRecord();
+    if (!src) return null;
+
+    const id = `placed_${++this.placedCounter}`;
+    const offsetX = src.worldX + 84;
+    const offsetY = src.worldY + 84;
+    const worldZ = sampleTerrainWorldZ(this.currentMap, offsetX, offsetY);
+
+    let propObj: THREE.Object3D;
+    let disposables: Array<{ dispose: () => void }> = [];
+
+    if (src.slotName) {
+      const inst = this.modelRegistry.instantiateSlotObject(src.slotName, { player: src.player });
+      propObj = inst.object;
+      disposables = inst.disposables;
+    } else if (src.customName) {
+      const tmpl = this.customModelTemplates.get(src.customName);
+      propObj = tmpl ? tmpl.clone() : createProceduralPropMesh('human_house');
+      if (!tmpl) {
+        disposables = [{ dispose: () => disposeObject3DResources(propObj) }];
+      }
+    } else {
+      propObj = createProceduralPropMesh(src.proceduralId ?? 'human_house');
+      disposables = [{ dispose: () => disposeObject3DResources(propObj) }];
+    }
+
+    propObj.position.set(offsetX, offsetY, worldZ);
+    propObj.rotation.set(0, 0, src.rotationZ);
+    propObj.scale.set(src.scale[0], src.scale[1], src.scale[2]);
+    propObj.userData.placedObjectId = id;
+    const shadowsActive = !this.isSoftwareGl && this.envSettings.shadowsEnabled;
+    applyShadowFlags(propObj, shadowsActive, shadowsActive);
+    this.placedPropsGroup.add(propObj);
+
+    const newRec: PlacedObjectRecord = {
+      id,
+      label: src.label,
+      slotName: src.slotName,
+      customName: src.customName,
+      proceduralId: src.proceduralId,
+      categoria: src.categoria,
+      source: src.source,
+      player: src.player,
+      worldX: offsetX,
+      worldY: offsetY,
+      worldZ,
+      rotationZ: src.rotationZ,
+      scale: [...src.scale],
+      object: propObj,
+      disposables,
+    };
+    this.placedObjectRecords.push(newRec);
+    this.selectPlacedObject(id);
+    this.emitOutlinerNodes();
+    return this.buildPlacedObjectSummary(newRec);
+  }
+
   public deleteSelectedPlacedObject(): void {
     const idx = this.placedObjectRecords.findIndex((r) => r.id === this.selectedPlacedId);
     if (idx < 0) return;
 
     const [rec] = this.placedObjectRecords.splice(idx, 1);
+    this.hiddenPlacedIds.delete(rec.id);
     this.transformControls.detach();
     this.transformControls.enabled = false;
     this.transformControls.getHelper().visible = false;
@@ -1307,6 +2802,7 @@ export class TerrainSceneController {
 
     this.selectedPlacedId = null;
     this.emitSelectedPlacedObject();
+    this.emitOutlinerNodes();
     this.requestRender();
   }
 
@@ -1582,11 +3078,31 @@ export class TerrainSceneController {
       let keepSteppingGame = false;
       if (this.appMode === 'editor') {
         this.applyKeyboardPan();
-        const edDamp = 1 - Math.exp(-12 * dt);
-        if (Math.abs(this.desiredCameraDistance - this.cameraDistance) > 0.5) {
-          this.cameraDistance += (this.desiredCameraDistance - this.cameraDistance) * edDamp;
+        const edDamp = 1 - Math.exp(-10 * dt);
+        const dx = this.desiredTargetX - this.targetX;
+        const dy = this.desiredTargetY - this.targetY;
+        const dDist = this.desiredCameraDistance - this.cameraDistance;
+        const dPitch = this.desiredCameraPitchDeg - this.cameraPitchDeg;
+        const dYaw = this.desiredCameraYawDeg - this.cameraYawDeg;
+        if (
+          Math.abs(dx) > 0.4 ||
+          Math.abs(dy) > 0.4 ||
+          Math.abs(dDist) > 0.5 ||
+          Math.abs(dPitch) > 0.06 ||
+          Math.abs(dYaw) > 0.06
+        ) {
+          this.targetX += dx * edDamp;
+          this.targetY += dy * edDamp;
+          this.cameraDistance += dDist * edDamp;
+          this.cameraPitchDeg += dPitch * edDamp;
+          this.cameraYawDeg += dYaw * edDamp;
           this.updateCameraTransform();
           keepSteppingGame = true;
+        }
+        this.syncPointLightsToShaders(timeSec);
+        if (this.editorSimulationEnabled) {
+          const simActive = this.stepWorldActorsAndVfx(dt, timeSec);
+          if (simActive) keepSteppingGame = true;
         }
       } else if (this.appMode === 'title') {
         const damp = 1 - Math.exp(-3.5 * dt);
@@ -1599,8 +3115,13 @@ export class TerrainSceneController {
         this.cameraDistance += (this.desiredCameraDistance - this.cameraDistance) * damp;
         this.cameraPitchDeg += (this.desiredCameraPitchDeg - this.cameraPitchDeg) * damp;
         this.updateCameraTransform();
+        this.syncPointLightsToShaders(timeSec);
         keepSteppingGame = true;
-      } else if (this.appMode === 'playing' && this.gameStateSnapshot) {
+      } else if (
+        this.appMode === 'playing' &&
+        (this.gameStateSnapshot || this.activeTemplateId !== 'pokemon_rpg')
+      ) {
+        this.syncPointLightsToShaders(timeSec);
         keepSteppingGame = this.stepPlayingMode(dt, timeSec);
       }
 
@@ -1626,7 +3147,17 @@ export class TerrainSceneController {
         }
       }
 
-      this.renderer.render(this.scene, this.camera);
+      const usePost = this.isPostProcessingActive();
+      const renderStartMs = performance.now();
+      if (usePost) {
+        const width = Math.max(1, this.container.clientWidth);
+        const height = Math.max(1, this.container.clientHeight);
+        this.ensureComposer(width, height).render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+      const frameDrawMs = Math.max(0.2, performance.now() - renderStartMs);
+      this.smoothedFrameMs = this.smoothedFrameMs * 0.85 + frameDrawMs * 0.15;
 
       this.framesSinceStats++;
       const now = performance.now();
@@ -1645,8 +3176,14 @@ export class TerrainSceneController {
           shallowWaterCount: this.waterResult?.shallowTileCount ?? 0,
           deepWaterCount: this.waterResult?.deepTileCount ?? 0,
           drawCalls: this.renderer.info.render.calls,
+          triangles: this.renderer.info.render.triangles,
+          geometries: this.renderer.info.memory.geometries,
+          textures: this.renderer.info.memory.textures,
+          frameMs: Number(this.smoothedFrameMs.toFixed(1)),
           fps: this.currentFps,
           isSoftwareGl: this.isSoftwareGl,
+          bloomActive: usePost,
+          shadowsActive: !this.isSoftwareGl && this.envSettings.shadowsEnabled,
         });
       }
 
@@ -1672,7 +3209,210 @@ export class TerrainSceneController {
     });
   }
 
+  private stepZeldaMode(dt: number, timeSec: number): boolean {
+    if (!this.zeldaBundle || !this.zeldaState) return false;
+    const prev = this.zeldaState;
+
+    let moveX = this.virtualJoyX;
+    let moveY = this.virtualJoyY;
+    if (this.keysHeld.has('ArrowLeft') || this.keysHeld.has('KeyA')) moveX -= 1;
+    if (this.keysHeld.has('ArrowRight') || this.keysHeld.has('KeyD')) moveX += 1;
+    if (this.keysHeld.has('ArrowUp') || this.keysHeld.has('KeyW')) moveY += 1;
+    if (this.keysHeld.has('ArrowDown') || this.keysHeld.has('KeyS')) moveY -= 1;
+
+    const attackPressed = this.zeldaAttackQueued;
+    const dashPressed = this.zeldaDashQueued;
+    const castArcanePressed = this.zeldaArcaneQueued;
+    const shieldHeld = this.zeldaShieldTouchHeld || this.keysHeld.has('KeyE');
+    this.zeldaAttackQueued = false;
+    this.zeldaDashQueued = false;
+    this.zeldaArcaneQueued = false;
+
+    const { state: next, events } = stepZeldaSimulation(
+      prev,
+      {
+        moveX,
+        moveY,
+        attackPressed,
+        shieldHeld,
+        dashPressed,
+        castArcanePressed,
+      },
+      this.zeldaBundle,
+      dt
+    );
+    this.zeldaState = next;
+
+    if (next.vfxCue && next.vfxCue.seq !== this.lastZeldaVfxSeq) {
+      this.lastZeldaVfxSeq = next.vfxCue.seq;
+      const vz = sampleTerrainWorldZ(this.currentMap, next.vfxCue.x, next.vfxCue.y);
+      this.worldVfxEngine.triggerWorldSpell(
+        next.vfxCue.x,
+        next.vfxCue.y,
+        vz + 24,
+        next.vfxCue.element
+      );
+    }
+
+    if (events.includes('hurt')) {
+      this.zeldaShakeTimer = 0.28;
+    } else if (this.zeldaShakeTimer > 0) {
+      this.zeldaShakeTimer = Math.max(0, this.zeldaShakeTimer - dt);
+    }
+
+    if (events.length > 0) {
+      this.onTemplateEvents?.('zelda_arpg', events);
+    }
+
+    const worldVfxActive = this.stepWorldActorsAndVfx(dt, timeSec);
+    this.templateActionLayer.worldGroup.visible = true;
+    this.templateActionLayer.fpsViewmodelGroup.visible = false;
+    this.templateActionLayer.syncZelda(next, this.currentMap, timeSec);
+
+    const damp = 1 - Math.exp(-9 * dt);
+    const desiredX = next.playerX + Math.cos(next.facingRad) * 28;
+    const desiredY = next.playerY + 24 + Math.sin(next.facingRad) * 18;
+    this.targetX += (desiredX - this.targetX) * damp;
+    this.targetY += (desiredY - this.targetY) * damp;
+    this.cameraDistance += (1040 - this.cameraDistance) * damp;
+    this.cameraPitchDeg += (52 - this.cameraPitchDeg) * damp;
+    this.cameraYawDeg += (0 - this.cameraYawDeg) * damp;
+
+    const shakeAmp = this.zeldaShakeTimer > 0 ? this.zeldaShakeTimer * 48 : 0;
+    const shakeX = shakeAmp > 0 ? Math.sin(timeSec * 65) * shakeAmp : 0;
+    const shakeY = shakeAmp > 0 ? Math.cos(timeSec * 52) * shakeAmp : 0;
+    this.updateCameraTransform(shakeX, shakeY);
+
+    const nowMs = performance.now();
+    const discreteChanged =
+      next.hp !== prev.hp ||
+      next.rupees !== prev.rupees ||
+      next.kills !== prev.kills ||
+      next.switchActivated !== prev.switchActivated ||
+      next.chestOpened !== prev.chestOpened ||
+      next.status !== prev.status ||
+      next.shieldActive !== prev.shieldActive;
+    if (discreteChanged || nowMs - this.zeldaHudEmitMs >= 70) {
+      this.zeldaHudEmitMs = nowMs;
+      this.onZeldaStateChange?.(next);
+    }
+
+    return next.status === 'playing' || worldVfxActive || this.zeldaShakeTimer > 0;
+  }
+
+  private stepFpsMode(dt: number, timeSec: number): boolean {
+    if (!this.fpsBundle || !this.fpsState) return false;
+    const prev = this.fpsState;
+
+    let forward = this.virtualJoyY;
+    let strafe = this.virtualJoyX;
+    if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) forward += 1;
+    if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) forward -= 1;
+    if (this.keysHeld.has('KeyD')) strafe += 1;
+    if (this.keysHeld.has('KeyA')) strafe -= 1;
+
+    let lookDeltaYaw = this.fpsLookDeltaYaw;
+    let lookDeltaPitch = this.fpsLookDeltaPitch;
+    this.fpsLookDeltaYaw = 0;
+    this.fpsLookDeltaPitch = 0;
+    if (this.keysHeld.has('ArrowLeft') || this.keysHeld.has('KeyQ')) lookDeltaYaw -= dt * 2.1;
+    if (this.keysHeld.has('ArrowRight') || this.keysHeld.has('KeyE')) lookDeltaYaw += dt * 2.1;
+
+    const jumpPressed = this.fpsJumpQueued;
+    const reloadPressed = this.fpsReloadQueued;
+    const switchWeapon = this.fpsSwitchWeaponQueued;
+    this.fpsJumpQueued = false;
+    this.fpsReloadQueued = false;
+    this.fpsSwitchWeaponQueued = undefined;
+
+    const fireHeld = this.fpsFireHeld || this.fpsTouchFireHeld;
+    const sprintHeld = this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight');
+
+    const { state: next, events } = stepFpsSimulation(
+      prev,
+      {
+        forward,
+        strafe,
+        lookDeltaYaw,
+        lookDeltaPitch,
+        jumpPressed,
+        sprintHeld,
+        fireHeld,
+        reloadPressed,
+        switchWeapon,
+      },
+      this.fpsBundle,
+      dt
+    );
+    this.fpsState = next;
+
+    if (next.vfxCue && next.vfxCue.seq !== this.lastFpsVfxSeq) {
+      this.lastFpsVfxSeq = next.vfxCue.seq;
+      this.worldVfxEngine.triggerWorldSpell(
+        next.vfxCue.x,
+        next.vfxCue.y,
+        next.vfxCue.z,
+        next.vfxCue.element
+      );
+    }
+
+    if (events.length > 0) {
+      this.onTemplateEvents?.('fps_arena', events);
+    }
+
+    const worldVfxActive = this.stepWorldActorsAndVfx(dt, timeSec);
+    const isMoving = Math.hypot(forward, strafe) > 0.06;
+    this.templateActionLayer.worldGroup.visible = true;
+    this.templateActionLayer.fpsViewmodelGroup.visible = next.status === 'playing';
+    this.templateActionLayer.syncFps(next, this.currentMap, timeSec, isMoving);
+
+    this.targetX = next.playerX;
+    this.targetY = next.playerY;
+    const groundZ = sampleTerrainWorldZ(this.currentMap, next.playerX, next.playerY);
+    const eyeZ = groundZ + 78 + next.playerZOffset;
+    const cp = Math.cos(next.pitchRad);
+    const dirX = Math.sin(next.yawRad) * cp;
+    const dirY = Math.cos(next.yawRad) * cp;
+    const dirZ = Math.sin(next.pitchRad);
+
+    this.camera.position.set(next.playerX, next.playerY, eyeZ);
+    this.camera.lookAt(
+      next.playerX + dirX * 140,
+      next.playerY + dirY * 140,
+      eyeZ + dirZ * 140
+    );
+    this.camera.updateMatrixWorld();
+    this.updateSunRigPosition();
+
+    const nowMs = performance.now();
+    const discreteChanged =
+      next.hp !== prev.hp ||
+      next.shield !== prev.shield ||
+      next.ammo !== prev.ammo ||
+      next.weapon !== prev.weapon ||
+      next.wave !== prev.wave ||
+      next.kills !== prev.kills ||
+      next.score !== prev.score ||
+      next.status !== prev.status ||
+      (next.reloadTimer > 0) !== (prev.reloadTimer > 0) ||
+      (next.hitmarkerTimer > 0) !== (prev.hitmarkerTimer > 0) ||
+      (next.damageFlashTimer > 0) !== (prev.damageFlashTimer > 0);
+    if (discreteChanged || nowMs - this.fpsHudEmitMs >= 55) {
+      this.fpsHudEmitMs = nowMs;
+      this.onFpsStateChange?.(next);
+    }
+
+    return next.status === 'playing' || worldVfxActive;
+  }
+
   private stepPlayingMode(dt: number, timeSec: number): boolean {
+    if (this.activeTemplateId === 'zelda_arpg') {
+      return this.stepZeldaMode(dt, timeSec);
+    }
+    if (this.activeTemplateId === 'fps_arena') {
+      return this.stepFpsMode(dt, timeSec);
+    }
+
     const state = this.gameStateSnapshot;
     if (!state) return false;
 
@@ -1681,10 +3421,37 @@ export class TerrainSceneController {
     }
 
     if (this.isBattleActive && state.battle) {
-      const anim = this.battleArenaLayer.stepAnimation(dt, timeSec);
+      let effectiveDt = dt;
+      if (this.hitStopTimer > 0) {
+        this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
+        effectiveDt = dt * 0.08;
+      }
+
+      const anim = this.battleArenaLayer.stepAnimation(effectiveDt, timeSec, this.camera);
+      const newHitStop = this.battleArenaLayer.consumeHitStop();
+      if (newHitStop > 0) {
+        this.hitStopTimer = Math.max(this.hitStopTimer, newHitStop);
+      }
+      const newPunch = this.battleArenaLayer.consumeCameraPunch();
+      if (newPunch > 0) {
+        this.cameraPunchOffset = Math.min(1, this.cameraPunchOffset + newPunch);
+      }
       const newShake = this.battleArenaLayer.consumeCameraShake();
       if (newShake > 0) {
-        this.cameraShakeAmount = Math.min(1, this.cameraShakeAmount + newShake);
+        this.cameraShakeAmount = Math.min(1.2, this.cameraShakeAmount + newShake);
+      }
+
+      if (this.fadeMaterial) {
+        const eclipse = this.battleArenaLayer.getDomeEclipseAlpha();
+        if (eclipse > 0.005) {
+          this.fadeMaterial.color.setRGB(
+            THREE.MathUtils.lerp(0.102, 0.025, eclipse),
+            THREE.MathUtils.lerp(0.145, 0.035, eclipse),
+            THREE.MathUtils.lerp(0.2, 0.11, eclipse)
+          );
+        } else {
+          this.fadeMaterial.color.set('#1a2533');
+        }
       }
 
       const damp = 1 - Math.exp(-10 * dt);
@@ -1699,6 +3466,12 @@ export class TerrainSceneController {
       this.cameraDistance += dDist * damp;
       this.cameraPitchDeg += dPitch * damp;
       this.cameraYawDeg += dYaw * damp;
+
+      if (this.cameraPunchOffset > 0.004) {
+        this.cameraPunchOffset *= Math.exp(-8.5 * dt);
+      } else {
+        this.cameraPunchOffset = 0;
+      }
 
       let shakeX = 0;
       let shakeY = 0;
@@ -1717,13 +3490,30 @@ export class TerrainSceneController {
         this.battleArenaLayer.getProjectedMarkers(this.camera, width, height)
       );
 
+      if (this.onVfxHudState) {
+        const flash = this.battleArenaLayer.getVfxScreenFlash();
+        const reaction = this.battleArenaLayer.getReactionBanner();
+        const metrics = this.battleArenaLayer.getVfxMetrics();
+        const sig = `${flash.color}:${flash.opacity.toFixed(2)}:${reaction?.id ?? 0}:${metrics.quality}:${metrics.preset}:${Math.round(metrics.activeParticles / 10)}`;
+        if (sig !== this.lastVfxHudSig) {
+          this.lastVfxHudSig = sig;
+          this.onVfxHudState({
+            flash: { color: flash.color, opacity: flash.opacity },
+            reaction,
+            metrics,
+          });
+        }
+      }
+
       const camStillSettling =
         Math.abs(dx) > 0.4 ||
         Math.abs(dy) > 0.4 ||
         Math.abs(dDist) > 0.6 ||
         Math.abs(dPitch) > 0.05 ||
         Math.abs(dYaw) > 0.05 ||
-        this.cameraShakeAmount > 0.01;
+        this.cameraShakeAmount > 0.01 ||
+        this.cameraPunchOffset > 0.004 ||
+        this.hitStopTimer > 0;
       return anim || camStillSettling;
     }
 
@@ -1778,6 +3568,26 @@ export class TerrainSceneController {
       this.onGamePlayerStep?.(targetPx, targetPy, facingRad, distMoved);
     }
 
+    // Evaluate dynamic world triggers & ambient VFX emitters in Exploration Play Mode
+    const actorActors = this.engineActorRecords.map((r) => r.actor);
+    if (!modalBlocking && actorActors.length > 0) {
+      const { triggered, nextInsideIds } = evaluateEnterTriggersForPosition({
+        actors: actorActors,
+        playerX: state.player.worldX,
+        playerY: state.player.worldY,
+        currentlyInsideIds: this.insideTriggerIds,
+        firedOnceIds: this.firedOnceTriggerIds,
+      });
+      this.insideTriggerIds = nextInsideIds;
+      for (const trig of triggered) {
+        if (trig.once) {
+          this.firedOnceTriggerIds.add(trig.id);
+        }
+        this.executeTriggerEffects(trig);
+      }
+    }
+    const worldVfxActive = this.stepWorldActorsAndVfx(dt, timeSec);
+
     this.gameWorldLayer.syncFromGameState(state, timeSec, isMoving);
 
     // Exponential damping camera follow + subtle look-ahead along facing direction
@@ -1810,7 +3620,39 @@ export class TerrainSceneController {
       Math.abs(desiredX - this.targetX) +
       Math.abs(desiredY - this.targetY) +
       Math.abs(this.playZoomDistance - this.cameraDistance);
-    return isMoving || camDiff > 1.2;
+    return isMoving || camDiff > 1.2 || worldVfxActive;
+  }
+
+  private stepWorldActorsAndVfx(dt: number, timeSec: number): boolean {
+    let anyActive = false;
+    for (const rec of this.engineActorRecords) {
+      const a = rec.actor;
+      if (!a.enabled || this.hiddenActorIds.has(a.id)) continue;
+      if (a.kind === 'point_light' && a.flicker && a.flicker !== 'none') {
+        anyActive = true;
+      } else if (a.kind === 'vfx_emitter') {
+        anyActive = true;
+        const rate = Math.max(1, a.ratePerSec ?? 12);
+        rec.emitterAccum += dt * rate;
+        const gz = sampleTerrainWorldZ(this.currentMap, a.worldX, a.worldY);
+        while (rec.emitterAccum >= 1) {
+          rec.emitterAccum -= 1;
+          this.worldVfxEngine.emitAmbientEmitterParticle(
+            a.worldX,
+            a.worldY,
+            gz + a.heightOffsetZ,
+            a.element ?? 'Fuego',
+            a.radius ?? 55,
+            a.scale ?? 1.0
+          );
+        }
+      }
+      if (this.appMode === 'editor' && (a.kind === 'vfx_emitter' || a.kind === 'trigger_zone')) {
+        rec.gizmo.rotation.z = timeSec * 0.45;
+      }
+    }
+    const vfxRunning = this.worldVfxEngine.update(dt, timeSec, this.camera);
+    return anyActive || vfxRunning;
   }
 
   private applyKeyboardPan(): void {
@@ -1846,6 +3688,8 @@ export class TerrainSceneController {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.composer?.setSize(width, height);
+    this.bloomPass?.setSize(width, height);
     this.requestRender();
   };
 
@@ -1865,6 +3709,29 @@ export class TerrainSceneController {
         if (id) {
           const rec = this.placedObjectRecords.find((r) => r.id === id);
           if (rec) return rec;
+        }
+        cur = cur.parent;
+      }
+    }
+    return null;
+  }
+
+  private pickEngineActorFromClientXY(clientX: number, clientY: number): EngineActor | null {
+    if (this.engineActorRecords.length === 0 || !this.engineActorGizmosGroup.visible) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+    this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+    const hits = this.raycaster.intersectObjects(this.engineActorGizmosGroup.children, true);
+    for (const hit of hits) {
+      let cur: THREE.Object3D | null = hit.object;
+      while (cur && cur !== this.engineActorGizmosGroup) {
+        const id = cur.userData?.engineActorId as string | undefined;
+        if (id) {
+          const rec = this.engineActorRecords.find((r) => r.actor.id === id);
+          if (rec) return rec.actor;
         }
         cur = cur.parent;
       }
@@ -1949,6 +3816,39 @@ export class TerrainSceneController {
       return;
     }
 
+    if (this.appMode === 'playing' && this.activeTemplateId === 'fps_arena') {
+      if (this.fpsState?.status === 'playing') {
+        if (e.button === 0) {
+          if (!this.fpsPointerLocked) {
+            this.requestFpsPointerLock();
+          }
+          this.fpsFireHeld = true;
+          this.lastPointerX = e.clientX;
+          this.lastPointerY = e.clientY;
+          this.requestRender();
+        } else if (e.button === 2) {
+          this.fpsDragLookActive = true;
+          this.lastPointerX = e.clientX;
+          this.lastPointerY = e.clientY;
+          this.requestRender();
+        }
+      }
+      return;
+    }
+
+    if (this.appMode === 'playing' && this.activeTemplateId === 'zelda_arpg') {
+      if (this.zeldaState?.status === 'playing') {
+        if (e.button === 0) {
+          this.zeldaAttackQueued = true;
+          this.requestRender();
+        } else if (e.button === 2) {
+          this.zeldaShieldTouchHeld = true;
+          this.requestRender();
+        }
+      }
+      return;
+    }
+
     if (this.appMode === 'playing' && this.isBattleActive) {
       if (e.button === 1 || e.button === 2) {
         this.isOrbitingBattle = true;
@@ -1981,6 +3881,11 @@ export class TerrainSceneController {
     const inEditor = this.editorSettings.category !== 'navigate';
 
     if (e.button === 0 && this.editorSettings.category === 'navigate') {
+      const hitActor = this.pickEngineActorFromClientXY(e.clientX, e.clientY);
+      if (hitActor) {
+        this.selectEngineActor(hitActor.id);
+        return;
+      }
       const hitPlaced = this.pickPlacedObjectFromClientXY(e.clientX, e.clientY);
       if (hitPlaced) {
         this.selectPlacedObject(hitPlaced.id);
@@ -1989,6 +3894,20 @@ export class TerrainSceneController {
     }
 
     if (inEditor && e.button === 0) {
+      if (this.editorSettings.category === 'actors') {
+        const hitActor = this.pickEngineActorFromClientXY(e.clientX, e.clientY);
+        if (hitActor) {
+          this.selectEngineActor(hitActor.id);
+          return;
+        }
+        const hit = this.updateHoverAtPointer(e.clientX, e.clientY);
+        if (!hit) return;
+        const presetId = (this.editorSettings.selectedActorPresetId ||
+          'torch_light') as EngineActorPresetId;
+        this.addEngineActor(presetId, hit.worldX ?? 0, hit.worldY ?? 0);
+        return;
+      }
+
       if (this.editorSettings.category === 'props') {
         const hitPlaced = this.pickPlacedObjectFromClientXY(e.clientX, e.clientY);
         if (hitPlaced) {
@@ -2009,9 +3928,13 @@ export class TerrainSceneController {
         const id = `placed_${++this.placedCounter}`;
 
         // During editor, hit always has worldX/worldY/worldZ (TerrainHitResult)
-        const worldX = hit.worldX ?? 0;
-        const worldY = hit.worldY ?? 0;
-        const worldZ = hit.worldZ ?? 0;
+        const rawX = hit.worldX ?? 0;
+        const rawY = hit.worldY ?? 0;
+        const worldX =
+          this.translationSnap > 0 ? Math.round(rawX / this.translationSnap) * this.translationSnap : rawX;
+        const worldY =
+          this.translationSnap > 0 ? Math.round(rawY / this.translationSnap) * this.translationSnap : rawY;
+        const worldZ = sampleTerrainWorldZ(this.currentMap, worldX, worldY);
 
         if (templateId.startsWith('slot:')) {
           const slotName = templateId.slice('slot:'.length);
@@ -2022,6 +3945,8 @@ export class TerrainSceneController {
           inst.object.rotation.set(0, 0, rotationZ);
           inst.object.scale.set(1, 1, 1);
           inst.object.userData.placedObjectId = id;
+          const shadowsActive = !this.isSoftwareGl && this.envSettings.shadowsEnabled;
+          applyShadowFlags(inst.object, shadowsActive, shadowsActive);
           this.placedPropsGroup.add(inst.object);
           this.placedObjectRecords.push({
             id,
@@ -2041,6 +3966,7 @@ export class TerrainSceneController {
             disposables: inst.disposables,
           });
           this.selectPlacedObject(id);
+          this.emitOutlinerNodes();
           return;
         }
 
@@ -2066,32 +3992,34 @@ export class TerrainSceneController {
         }
 
         const isProcedural = !templateId.startsWith('custom:');
-        const terrainHit = hit as TerrainHitResult;
-        propObj.position.set(terrainHit.worldX, terrainHit.worldY, terrainHit.worldZ);
-        propObj.rotation.set(0, 0, rotationZ);
-        propObj.scale.set(1, 1, 1);
-        propObj.userData.placedObjectId = id;
-        this.placedPropsGroup.add(propObj);
-        this.placedObjectRecords.push({
-          id,
-          label,
-          slotName: null,
-          customName,
-          proceduralId,
-          categoria,
-          source,
-          player,
-          worldX: terrainHit.worldX,
-          worldY: terrainHit.worldY,
-          worldZ: terrainHit.worldZ,
-          rotationZ,
-          scale: [1, 1, 1],
-          object: propObj,
-          disposables: isProcedural ? [{ dispose: () => disposeObject3DResources(propObj) }] : [],
-        });
-        this.selectPlacedObject(id);
-        return;
-      }
+          propObj.position.set(worldX, worldY, worldZ);
+          propObj.rotation.set(0, 0, rotationZ);
+          propObj.scale.set(1, 1, 1);
+          propObj.userData.placedObjectId = id;
+          const shadowsActive = !this.isSoftwareGl && this.envSettings.shadowsEnabled;
+          applyShadowFlags(propObj, shadowsActive, shadowsActive);
+          this.placedPropsGroup.add(propObj);
+          this.placedObjectRecords.push({
+            id,
+            label,
+            slotName: null,
+            customName,
+            proceduralId,
+            categoria,
+            source,
+            player,
+            worldX,
+            worldY,
+            worldZ,
+            rotationZ,
+            scale: [1, 1, 1],
+            object: propObj,
+            disposables: isProcedural ? [{ dispose: () => disposeObject3DResources(propObj) }] : [],
+          });
+          this.selectPlacedObject(id);
+          this.emitOutlinerNodes();
+          return;
+        }
 
       const hit = this.updateHoverAtPointer(e.clientX, e.clientY);
       if (hit) {
@@ -2152,7 +4080,11 @@ export class TerrainSceneController {
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
 
-        if (this.isBattleActive && this.appMode === 'playing' && movedFromStart > 10) {
+        if (this.appMode === 'playing' && this.activeTemplateId === 'fps_arena' && movedFromStart > 4) {
+          this.fpsLookDeltaYaw += dx * 0.0055;
+          this.fpsLookDeltaPitch -= dy * 0.0045;
+          this.requestRender();
+        } else if (this.isBattleActive && this.appMode === 'playing' && movedFromStart > 10) {
           this.touchOrbitActive = true;
           this.desiredCameraYawDeg -= dx * 0.42;
           this.desiredCameraPitchDeg = Math.max(
@@ -2169,6 +4101,25 @@ export class TerrainSceneController {
           this.updateCameraTransform();
           this.requestRender();
         }
+      }
+      return;
+    }
+
+    if (this.appMode === 'playing' && this.activeTemplateId === 'fps_arena') {
+      if (this.fpsPointerLocked) {
+        this.fpsLookDeltaYaw += (e.movementX || 0) * 0.0024;
+        this.fpsLookDeltaPitch -= (e.movementY || 0) * 0.0020;
+        this.requestRender();
+        return;
+      }
+      if (this.fpsDragLookActive || this.fpsFireHeld) {
+        const dx = e.clientX - this.lastPointerX;
+        const dy = e.clientY - this.lastPointerY;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.fpsLookDeltaYaw += dx * 0.0048;
+        this.fpsLookDeltaPitch -= dy * 0.0038;
+        this.requestRender();
       }
       return;
     }
@@ -2282,6 +4233,11 @@ export class TerrainSceneController {
 
     this.isPanning = false;
     this.isOrbitingBattle = false;
+    if (e.button === 0) this.fpsFireHeld = false;
+    if (e.button === 2) {
+      this.fpsDragLookActive = false;
+      this.zeldaShieldTouchHeld = false;
+    }
     if (this.isGizmoDragging) return;
     if (this.activeStroke && this.strokeBeforeVertices) {
       this.onStrokeCommitted?.(this.strokeBeforeVertices, { ...this.editorSettings });
@@ -2303,6 +4259,9 @@ export class TerrainSceneController {
     }
     this.isPanning = false;
     this.isOrbitingBattle = false;
+    this.fpsFireHeld = false;
+    this.fpsDragLookActive = false;
+    this.zeldaShieldTouchHeld = false;
   };
 
   private readonly onWheel = (e: WheelEvent): void => {
@@ -2343,16 +4302,64 @@ export class TerrainSceneController {
     if (activeTag === 'input' && (activeEl as HTMLInputElement).type !== 'range') return;
     if (e.ctrlKey || e.metaKey) return;
 
+    if ((e.code === 'Delete' || e.code === 'Backspace') && this.selectedActorId) {
+      e.preventDefault();
+      this.deleteSelectedEngineActor();
+      return;
+    }
+
     if ((e.code === 'Delete' || e.code === 'Backspace') && this.selectedPlacedId) {
       e.preventDefault();
       this.deleteSelectedPlacedObject();
       return;
     }
 
-    if (e.code === 'Escape' && this.selectedPlacedId) {
+    if (e.code === 'KeyF' && this.appMode === 'editor' && this.selectedActorId) {
+      e.preventDefault();
+      this.focusCameraOnActor(this.selectedActorId);
+      return;
+    }
+
+    if (e.code === 'KeyF' && this.appMode === 'editor' && this.selectedPlacedId) {
+      e.preventDefault();
+      this.focusCameraOnPlacedObject(this.selectedPlacedId);
+      return;
+    }
+
+    if (e.code === 'Escape' && (this.selectedPlacedId || this.selectedActorId)) {
       e.preventDefault();
       this.selectPlacedObject(null);
+      this.selectEngineActor(null);
       return;
+    }
+
+    if (this.appMode === 'playing' && this.activeTemplateId === 'zelda_arpg') {
+      if (e.code === 'Space' && !e.repeat) {
+        e.preventDefault();
+        this.zeldaAttackQueued = true;
+        this.requestRender();
+      } else if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat) {
+        this.zeldaDashQueued = true;
+        this.requestRender();
+      } else if (e.code === 'KeyQ' && !e.repeat) {
+        this.zeldaArcaneQueued = true;
+        this.requestRender();
+      }
+    } else if (this.appMode === 'playing' && this.activeTemplateId === 'fps_arena') {
+      if (e.code === 'Space' && !e.repeat) {
+        e.preventDefault();
+        this.fpsJumpQueued = true;
+        this.requestRender();
+      } else if (e.code === 'KeyR' && !e.repeat) {
+        this.fpsReloadQueued = true;
+        this.requestRender();
+      } else if (e.code === 'Digit1' && !e.repeat) {
+        this.fpsSwitchWeaponQueued = 'pulse_rifle';
+        this.requestRender();
+      } else if (e.code === 'Digit2' && !e.repeat) {
+        this.fpsSwitchWeaponQueued = 'plasma_cannon';
+        this.requestRender();
+      }
     }
 
     if (
@@ -2363,7 +4370,11 @@ export class TerrainSceneController {
       e.code === 'KeyW' ||
       e.code === 'KeyA' ||
       e.code === 'KeyS' ||
-      e.code === 'KeyD'
+      e.code === 'KeyD' ||
+      e.code === 'KeyE' ||
+      e.code === 'KeyQ' ||
+      e.code === 'ShiftLeft' ||
+      e.code === 'ShiftRight'
     ) {
       this.keysHeld.add(e.code);
       this.requestRender();
@@ -2374,12 +4385,22 @@ export class TerrainSceneController {
     this.keysHeld.delete(e.code);
   };
 
+  private readonly onPointerLockChangeEvent = (): void => {
+    const locked = document.pointerLockElement === this.renderer.domElement;
+    this.fpsPointerLocked = locked;
+    this.onPointerLockChange?.(locked);
+  };
+
   private readonly onWindowBlur = (): void => {
     this.keysHeld.clear();
     this.virtualJoyX = 0;
     this.virtualJoyY = 0;
     this.isPanning = false;
     this.isOrbitingBattle = false;
+    this.fpsFireHeld = false;
+    this.fpsTouchFireHeld = false;
+    this.fpsDragLookActive = false;
+    this.zeldaShieldTouchHeld = false;
     this.activeTouchPointers.clear();
     this.lastPinchDist = null;
     this.touchOrbitActive = false;
@@ -2397,6 +4418,7 @@ export class TerrainSceneController {
     window.addEventListener('resize', this.onResize);
     window.addEventListener('blur', this.onWindowBlur);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
+    document.addEventListener('pointerlockchange', this.onPointerLockChangeEvent);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('pointermove', this.onPointerMove);
@@ -2413,11 +4435,13 @@ export class TerrainSceneController {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
+    this.exitFpsPointerLock();
 
     const dom = this.renderer.domElement;
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    document.removeEventListener('pointerlockchange', this.onPointerLockChangeEvent);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('pointermove', this.onPointerMove);
@@ -2439,6 +4463,15 @@ export class TerrainSceneController {
     this.selectionFeedback.dispose();
     this.gameWorldLayer.dispose();
     this.battleArenaLayer.dispose();
+    this.worldVfxEngine.dispose();
+    this.camera.remove(this.templateActionLayer.fpsViewmodelGroup);
+    this.templateActionLayer.dispose();
+
+    for (const rec of this.engineActorRecords) {
+      disposeObject3DResources(rec.gizmo);
+      rec.light?.dispose();
+    }
+    this.engineActorRecords = [];
 
     for (const rec of this.placedObjectRecords) {
       for (const d of rec.disposables) d.dispose();
@@ -2471,6 +4504,16 @@ export class TerrainSceneController {
       this.fadeMaterial.dispose();
       this.fadeMaterial = null;
     }
+
+    this.scene.remove(this.skyDome.mesh);
+    this.skyDome.dispose();
+    this.bloomPass?.dispose();
+    this.outputPass?.dispose();
+    this.composer?.dispose();
+    this.composer = null;
+    this.bloomPass = null;
+    this.outputPass = null;
+    this.renderPass = null;
 
     this.renderer.dispose();
     if (dom.parentNode) {

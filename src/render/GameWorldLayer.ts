@@ -10,6 +10,7 @@ import { createProceduralPropMesh } from '../editor/modelLoader';
 import { GameState, MapId, TallGrassPatch } from '../game/types';
 import { disposeObject3DResources } from '../models/modelNormalizer';
 import { ModelSlotRegistry } from '../models/modelRegistry';
+import { applyShadowFlags } from './engineEnvironment';
 
 function createContactShadowTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -322,6 +323,7 @@ export class GameWorldLayer {
   private grassBaseTransforms: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
   private propDisposables: Array<{ dispose: () => void }> = [];
   private currentMapId: MapId | null = null;
+  private shadowsEnabled = false;
 
   constructor(
     private readonly modelRegistry: ModelSlotRegistry,
@@ -337,6 +339,17 @@ export class GameWorldLayer {
     });
     this.actorsGroup.add(this.playerRig.root);
     this.group.add(this.propsGroup, this.grassGroup, this.interactablesGroup, this.actorsGroup);
+  }
+
+  public setShadowsEnabled(enabled: boolean): void {
+    this.shadowsEnabled = enabled;
+    applyShadowFlags(this.actorsGroup, enabled, enabled);
+    applyShadowFlags(this.propsGroup, enabled, enabled);
+    applyShadowFlags(this.interactablesGroup, enabled, enabled);
+    if (this.grassMesh) {
+      this.grassMesh.castShadow = false;
+      this.grassMesh.receiveShadow = enabled;
+    }
   }
 
   public setEditorPreview(
@@ -443,6 +456,7 @@ export class GameWorldLayer {
 
     // 4. Rebuild Tall Grass InstancedMesh
     this.rebuildTallGrass(mapId, def.tallGrass);
+    this.setShadowsEnabled(this.shadowsEnabled);
   }
 
   public rebuildMapProps(mapId?: MapId): void {
@@ -490,6 +504,7 @@ export class GameWorldLayer {
       propObj.position.set(p.worldX, p.worldY, z);
       propObj.rotation.set(0, 0, THREE.MathUtils.degToRad(p.rotationDeg));
       propObj.scale.set(sx, sy, sz);
+      applyShadowFlags(propObj, this.shadowsEnabled, this.shadowsEnabled);
       this.propsGroup.add(propObj);
     }
   }

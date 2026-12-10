@@ -232,6 +232,38 @@ class SoundEngine {
       });
     });
   }
+
+  public playUltimateBurst(): void {
+    // Charge whoosh + sub-bass drop + crystalline harmonic chord
+    this.playNoise(0.32, 750, 0.12);
+    this.playTone({ freqStart: 130, freqEnd: 46, duration: 0.45, type: 'sawtooth', gain: 0.14 });
+    this.playTone({ freqStart: 293.66, freqEnd: 587.33, duration: 0.28, delay: 0.06, type: 'triangle', gain: 0.11 });
+    const chord = [587.33, 739.99, 880, 1174.66];
+    chord.forEach((n, idx) => {
+      this.playTone({
+        freqStart: n,
+        freqEnd: n * 1.015,
+        duration: 0.42,
+        delay: 0.16 + idx * 0.04,
+        type: 'sine',
+        gain: 0.085,
+      });
+    });
+  }
+
+  public playElementalReaction(): void {
+    const notes = [659.25, 880, 1318.51];
+    notes.forEach((n, idx) => {
+      this.playTone({
+        freqStart: n,
+        freqEnd: n * 1.04,
+        duration: 0.2,
+        delay: idx * 0.035,
+        type: 'triangle',
+        gain: 0.085,
+      });
+    });
+  }
 }
 
 export const sfx = new SoundEngine();

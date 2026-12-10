@@ -9,12 +9,14 @@ import {
   ChevronUp,
   CircleDot,
   Compass,
+  Flame,
   Footprints,
   RotateCcw,
   RotateCw,
   ShieldAlert,
   Sparkles,
   Swords,
+  Zap,
 } from 'lucide-react';
 import { formatLootSummary } from '../game/alchemy';
 import { MOVES_DB, SPECIES_BY_ID, getUltimateMoveName } from '../game/pokedexData';
@@ -36,6 +38,12 @@ import {
   TacticalUnit,
 } from '../game/types';
 import { ProjectedBattleUnit } from '../render/BattleArenaLayer';
+import {
+  ReactionBannerState,
+  ScreenFlashState,
+  VfxEngineMetrics,
+  VfxQualityPreset,
+} from '../vfx/types';
 import { CreatureArt, OrbIcon, PotionIcon, RulerIcon } from './CreatureArt';
 
 interface TacticalBattleOverlayProps {
@@ -44,6 +52,14 @@ interface TacticalBattleOverlayProps {
   inventory: InventoryState;
   projectedMarkers: ProjectedBattleUnit[];
   hoveredCell: { gx: number; gy: number } | null;
+  vfxHudState: {
+    flash: ScreenFlashState;
+    reaction: ReactionBannerState | null;
+    metrics: VfxEngineMetrics;
+  } | null;
+  vfxQualityPreset: VfxQualityPreset;
+  onCycleVfxQuality: () => void;
+  onOpenHiveWorkshop: () => void;
   onOrbitCamera: (deltaYawDeg: number) => void;
   onResetCamera: () => void;
   onSelectUnit: (unitId: string) => void;
@@ -77,12 +93,30 @@ function getTileDescriptor(battle: BattleState, cell: { gx: number; gy: number }
   return `Casilla ${coords}`;
 }
 
+function formatVfxPresetLabel(preset: VfxQualityPreset, resolved?: string): string {
+  const map: Record<VfxQualityPreset, string> = {
+    auto: 'Auto',
+    low: 'Baja',
+    medium: 'Media',
+    high: 'Alta',
+  };
+  if (preset === 'auto' && resolved) {
+    const rMap: Record<string, string> = { low: 'Baja', medium: 'Media', high: 'Alta' };
+    return `Auto (${rMap[resolved] ?? resolved})`;
+  }
+  return map[preset];
+}
+
 export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
   battle,
   party,
   inventory,
   projectedMarkers,
   hoveredCell,
+  vfxHudState,
+  vfxQualityPreset,
+  onCycleVfxQuality,
+  onOpenHiveWorkshop,
   onOrbitCamera,
   onResetCamera,
   onSelectUnit,
@@ -223,6 +257,43 @@ export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
       data-testid="battle-overlay"
       className="fixed inset-0 z-30 pointer-events-none select-none overflow-hidden"
     >
+      {/* Screen Impact Flash */}
+      {vfxHudState && vfxHudState.flash.opacity > 0.01 && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 pointer-events-none z-10"
+          style={{
+            backgroundColor: vfxHudState.flash.color,
+            opacity: vfxHudState.flash.opacity * 0.45,
+          }}
+        />
+      )}
+
+      {/* Elemental Reaction / Ultimate Callout Banner */}
+      {vfxHudState?.reaction && (
+        <div
+          key={vfxHudState.reaction.id}
+          className="animate-pop-in fixed top-16 sm:top-20 inset-x-0 z-20 flex justify-center px-3 pointer-events-none"
+        >
+          <div
+            className="rounded-xl bg-slate-950/92 border-2 px-5 py-2 shadow-2xl text-center"
+            style={{ borderColor: vfxHudState.reaction.colorHex }}
+          >
+            <div
+              className="font-display font-extrabold text-base sm:text-lg tracking-wide uppercase"
+              style={{ color: vfxHudState.reaction.colorHex }}
+            >
+              {vfxHudState.reaction.label}
+            </div>
+            {vfxHudState.reaction.subtitle && (
+              <div className="text-[11px] font-semibold text-slate-200">
+                {vfxHudState.reaction.subtitle}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Projected World-to-Screen Unit Plates over 3D Models */}
       {projectedMarkers.map((marker) => {
         if (!marker.visible) return null;
@@ -359,8 +430,30 @@ export const TacticalBattleOverlay: React.FC<TacticalBattleOverlayProps> = ({
           </div>
         </div>
 
-        {/* Camera Orbit & Retreat Controls */}
-        <div className="pointer-events-auto flex items-center gap-1.5">
+        {/* Camera Orbit, VFX Quality, Hive Packs & Retreat Controls */}
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="vfx-quality-btn"
+            onClick={onCycleVfxQuality}
+            title={`Calidad VFX (partículas activas: ${vfxHudState?.metrics.activeParticles ?? 0})`}
+            className="min-h-[42px] px-2.5 rounded-xl bg-slate-950/90 hover:bg-slate-800 border border-slate-700/80 text-[11px] font-semibold text-sky-300 flex items-center gap-1.5 shadow-xl whitespace-nowrap transition"
+          >
+            <Zap className="w-3.5 h-3.5 text-amber-400" />
+            <span>VFX: {formatVfxPresetLabel(vfxQualityPreset, vfxHudState?.metrics.quality)}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="battle-hive-btn"
+            onClick={onOpenHiveWorkshop}
+            title="Importar modelos MDX / texturas BLP de Hive Workshop para efectos"
+            className="min-h-[42px] px-2.5 rounded-xl bg-slate-950/90 hover:bg-slate-800 border border-slate-700/80 text-[11px] font-semibold text-amber-300 flex items-center gap-1.5 shadow-xl whitespace-nowrap transition"
+          >
+            <Flame className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden sm:inline">Packs / Hive</span>
+          </button>
+
           <div className="flex items-center rounded-xl bg-slate-950/90 border border-slate-700/80 p-1 shadow-xl">
             <button
               type="button"

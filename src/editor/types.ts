@@ -7,7 +7,14 @@ import { TerrainVertex } from '../terrain/types';
 
 export type BrushShape = 'circle' | 'square';
 
-export type EditorToolCategory = 'navigate' | 'texture' | 'cliff' | 'height' | 'flags' | 'props';
+export type EditorToolCategory =
+  | 'navigate'
+  | 'texture'
+  | 'cliff'
+  | 'height'
+  | 'flags'
+  | 'props'
+  | 'actors';
 
 export type CliffToolMode =
   | 'same'
@@ -60,6 +67,7 @@ export interface EditorBrushSettings {
   selectedPlayerIndex?: number;
   propInteractionMode?: PropInteractionMode;
   gizmoMode?: GizmoTransformMode;
+  selectedActorPresetId?: string;
 }
 
 export interface VertexDelta {

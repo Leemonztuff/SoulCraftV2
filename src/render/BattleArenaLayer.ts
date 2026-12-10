@@ -25,6 +25,16 @@ import { createProceduralPropMesh } from '../editor/modelLoader';
 import { disposeObject3DResources } from '../models/modelNormalizer';
 import { ModelSlotRegistry } from '../models/modelRegistry';
 import { TerrainMapData } from '../terrain/types';
+import { applyShadowFlags } from './engineEnvironment';
+import { VfxEngine } from '../vfx/VfxEngine';
+import {
+  CustomHiveVfxOverride,
+  ReactionBannerState,
+  ScreenFlashState,
+  VfxEngineMetrics,
+  VfxPerformanceProfile,
+  VfxQualityPreset,
+} from '../vfx/types';
 
 export interface ProjectedBattleUnit {
   id: string;
@@ -714,12 +724,28 @@ export class BattleArenaLayer {
 
   private activeTerrain: TerrainMapData | null = null;
   private lastBattleRef: BattleState | null = null;
+  public readonly vfxEngine: VfxEngine;
+  private lastProcessedVfxSeq = 0;
+  private hasInitialSync = false;
+  private shadowsEnabled = false;
 
   /** Center of the tactical grid in world coordinates (player position at battle start). */
   private battleCenterX = 0;
   private battleCenterY = 0;
 
-  constructor(private readonly modelRegistry: ModelSlotRegistry) {
+  private readonly resolveCellWorld = (
+    gx: number,
+    gy: number
+  ): { x: number; y: number; z: number } => {
+    const { worldX, worldY } = tacticalCellToWorld(gx, gy);
+    const x = this.battleCenterX + worldX;
+    const y = this.battleCenterY + worldY;
+    const z = this.getTileSurfaceZ(gx, gy, x, y);
+    return { x, y, z };
+  };
+
+  constructor(private readonly modelRegistry: ModelSlotRegistry, isSoftwareGl = false) {
+    this.vfxEngine = new VfxEngine(isSoftwareGl);
     this.shadowTex = createContactShadowTex();
     this.arenaTurfTex = createProceduralArenaTexture('turf');
     this.arenaStoneTex = createProceduralArenaTexture('stone');
@@ -762,15 +788,65 @@ export class BattleArenaLayer {
       this.selectionRing,
       this.hoverRing,
       this.fxGroup,
+      this.vfxEngine.group,
       this.actorsGroup
     );
     this.group.visible = false;
   }
 
+  public setShadowsEnabled(enabled: boolean): void {
+    this.shadowsEnabled = enabled;
+    applyShadowFlags(this.tilesGroup, false, enabled);
+    applyShadowFlags(this.propsGroup, enabled, enabled);
+    applyShadowFlags(this.actorsGroup, enabled, enabled);
+    if (this.grassMesh) {
+      this.grassMesh.castShadow = false;
+      this.grassMesh.receiveShadow = enabled;
+    }
+  }
+
   public consumeCameraShake(): number {
-    const val = this.pendingCameraShake;
+    const val = this.pendingCameraShake + this.vfxEngine.consumeCameraShake();
     this.pendingCameraShake = 0;
-    return val;
+    return Math.min(1.25, val);
+  }
+
+  public consumeHitStop(): number {
+    return this.vfxEngine.consumeHitStop();
+  }
+
+  public consumeCameraPunch(): number {
+    return this.vfxEngine.consumeCameraPunch();
+  }
+
+  public getVfxScreenFlash(): ScreenFlashState {
+    return this.vfxEngine.getScreenFlash();
+  }
+
+  public getDomeEclipseAlpha(): number {
+    return this.vfxEngine.getDomeEclipseAlpha();
+  }
+
+  public getReactionBanner(): ReactionBannerState | null {
+    return this.vfxEngine.getReactionBanner();
+  }
+
+  public setVfxQualityPreset(
+    preset: VfxQualityPreset,
+    isSoftwareGl = false
+  ): VfxPerformanceProfile {
+    return this.vfxEngine.setQualityPreset(preset, isSoftwareGl);
+  }
+
+  public applyCustomHiveOverride(
+    override: CustomHiveVfxOverride | null,
+    role: 'projectile' | 'impact' | 'aura'
+  ): void {
+    this.vfxEngine.applyCustomHiveOverride(override, role);
+  }
+
+  public getVfxMetrics(): VfxEngineMetrics {
+    return this.vfxEngine.getMetrics();
   }
 
   private getTileSurfaceZ(gx: number, gy: number, wx: number, wy: number): number {
@@ -1391,8 +1467,33 @@ export class BattleArenaLayer {
           hpDeltaTimer: 0,
         };
         this.unitActors.set(u.unitId, rec);
-        if (battle.turnCount >= 1 && !u.isRuler && this.unitActors.size > 2) {
+        if (this.hasInitialSync && !u.isRuler) {
           this.spawnImpactRing(wx, wy, worldZ, '#fbbf24');
+          const hatchSpecies = u.speciesId ? SPECIES_BY_ID[u.speciesId] : null;
+          this.vfxEngine.playCue(
+            {
+              seq: -1,
+              kind: 'hatch',
+              moveId: 'hatch',
+              moveName: 'Eclosión',
+              moveType: hatchSpecies?.type ?? 'Normal',
+              attackerUnitId: u.unitId,
+              attackerX: u.x,
+              attackerY: u.y,
+              isRuler: false,
+              targets: [
+                {
+                  unitId: u.unitId,
+                  x: u.x,
+                  y: u.y,
+                  damage: 0,
+                  effectiveness: 1,
+                  angleZone: 'front',
+                },
+              ],
+            },
+            this.resolveCellWorld
+          );
         }
       } else {
         const hpDelta = u.hp - rec.lastHp;
@@ -1401,8 +1502,14 @@ export class BattleArenaLayer {
           rec.lastHpDelta = hpDelta;
           rec.hpDeltaSeq += 1;
           rec.hpDeltaTimer = 1.05;
-          this.pendingCameraShake = Math.min(1, this.pendingCameraShake + 0.75);
-          this.spawnImpactRing(wx, wy, worldZ, '#f43f5e');
+          const hasUnseenCue = Boolean(
+            (battle.vfxQueue && battle.vfxQueue.some((c) => c.seq > this.lastProcessedVfxSeq)) ||
+              (battle.lastVfxCue && battle.lastVfxCue.seq > this.lastProcessedVfxSeq)
+          );
+          if (!hasUnseenCue) {
+            this.pendingCameraShake = Math.min(1, this.pendingCameraShake + 0.5);
+            this.spawnImpactRing(wx, wy, worldZ, '#f43f5e');
+          }
         } else if (hpDelta > 0) {
           rec.lastHpDelta = hpDelta;
           rec.hpDeltaSeq += 1;
@@ -1424,7 +1531,21 @@ export class BattleArenaLayer {
         rec.targetZ = worldZ;
         rec.targetYaw = yaw;
       }
+
+      const sp = u.speciesId ? SPECIES_BY_ID[u.speciesId] : null;
+      this.vfxEngine.auraSystem.syncUnitAura({
+        unitId: u.unitId,
+        x: wx,
+        y: wy,
+        z: worldZ,
+        element: sp?.type ?? 'Normal',
+        team: u.team,
+        isRuler: u.isRuler,
+        ultimateReady: !u.isRuler && u.lifespan <= 3,
+      });
     }
+
+    this.vfxEngine.auraSystem.retainOnly(aliveIds);
 
     for (const [id, rec] of this.unitActors.entries()) {
       if (!aliveIds.has(id)) {
@@ -1480,9 +1601,25 @@ export class BattleArenaLayer {
     } else {
       this.selectionRing.visible = false;
     }
+
+    // 5. Play unseen combat VFX cues
+    const cues =
+      battle.vfxQueue && battle.vfxQueue.length > 0
+        ? battle.vfxQueue
+        : battle.lastVfxCue
+          ? [battle.lastVfxCue]
+          : [];
+    for (const cue of cues) {
+      if (cue.seq > this.lastProcessedVfxSeq) {
+        this.lastProcessedVfxSeq = cue.seq;
+        this.vfxEngine.playCue(cue, this.resolveCellWorld);
+      }
+    }
+    this.setShadowsEnabled(this.shadowsEnabled);
+    this.hasInitialSync = true;
   }
 
-  public stepAnimation(dt: number, timeSec: number): boolean {
+  public stepAnimation(dt: number, timeSec: number, camera?: THREE.Camera): boolean {
     if (!this.group.visible) return false;
     let animating = false;
     const damp = 1 - Math.exp(-11 * dt);
@@ -1579,7 +1716,8 @@ export class BattleArenaLayer {
       animating = true;
     }
 
-    return animating;
+    const vfxActive = camera ? this.vfxEngine.update(dt, timeSec, camera) : false;
+    return animating || vfxActive;
   }
 
   public getProjectedMarkers(
@@ -1725,10 +1863,15 @@ export class BattleArenaLayer {
     this.hoverRing.visible = false;
     this.activeTerrain = null;
     this.lastBattleRef = null;
+    this.lastProcessedVfxSeq = 0;
+    this.hasInitialSync = false;
+    this.vfxEngine.clearAllActiveVfx();
+    this.vfxEngine.clearMarks();
   }
 
   public dispose(): void {
     this.clearArenaMeshes();
+    this.vfxEngine.dispose();
     this.impactRingGeo.dispose();
     this.selectionRing.geometry.dispose();
     (this.selectionRing.material as THREE.Material).dispose();

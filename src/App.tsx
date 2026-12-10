@@ -15,31 +15,64 @@ import {
   Download,
   Eye,
   FileJson,
-  Gamepad2,
+  Flame,
+  FolderOpen,
   Grid3X3,
   Layers,
+  ListTree,
   MapPin,
   Pause,
   Play,
   RotateCcw,
   Route,
+  Save,
+  Sparkles,
+  Sun,
   Upload,
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import { sfx } from './audio/sfx';
-import { PotionIcon, SeedIcon, SolutionIcon, TitleEmblem } from './components/CreatureArt';
+import { PotionIcon, SeedIcon, SolutionIcon } from './components/CreatureArt';
 import { DialogueBox } from './components/DialogueBox';
 import { GameMenuModal, MenuTab } from './components/GameMenuModal';
 import { IncubatorModal } from './components/IncubatorModal';
 import { MobileControls } from './components/MobileControls';
 import { StarterSelectionModal } from './components/StarterSelectionModal';
 import { TacticalBattleOverlay } from './components/TacticalBattleOverlay';
+import { TemplateHudAction, TemplateHudOverlay } from './components/TemplateHudOverlay';
+import { TitleTemplateHub } from './components/TitleTemplateHub';
+import { AiDirectorModal } from './components/AiDirectorModal';
+import { AssetLibraryPanel } from './components/AssetLibraryPanel';
+import { PlugAndPlayPanel } from './components/PlugAndPlayPanel';
+import { EngineOperation, executeEngineOperations } from './engine/sceneOperations';
+import { PlugAndPlayLogicRule } from './engine/logicPlugAndPlay';
 import { EditorPalette } from './editor/EditorPalette';
+import { EngineInspectorPanel, EngineInspectorTab } from './editor/EngineInspectorPanel';
+import { EngineOutlinerPanel } from './editor/EngineOutlinerPanel';
+import { HiveWorkshopModal } from './editor/HiveWorkshopModal';
 import { ModelSlotsModal } from './editor/ModelSlotsModal';
 import { RiggingStudioModal } from './editor/RiggingStudioModal';
 import { TerrainHistoryManager } from './editor/history';
+import { EngineActor } from './render/engineActors';
+import {
+  ENGINE_ENVIRONMENT_PRESETS,
+  EngineEnvironmentSettings,
+  SceneOutlinerNode,
+  ViewportShadingMode,
+  createDefaultEngineEnvironment,
+  parseEngineSceneDocument,
+} from './render/engineEnvironment';
+import { loadSavedVfxQualityPreset } from './vfx/performance';
+import {
+  CustomHiveVfxOverride,
+  ReactionBannerState,
+  ScreenFlashState,
+  VfxEngineMetrics,
+  VfxQualityPreset,
+} from './vfx/types';
 import { EditorBrushSettings, EditorToolCategory, PlacedObjectSummary } from './editor/types';
 import { incubateSeed, rebirthCreatureInParty } from './game/alchemy';
 import {
@@ -84,7 +117,7 @@ import {
   createEmptySeedsRecord,
   createEmptySolutionsRecord,
 } from './game/pokedexData';
-import { AppScreenMode, GameState, MapId } from './game/types';
+import { AppScreenMode, GameState, MapId, MapPropPlacement } from './game/types';
 import { ModelRegistrySnapshot } from './models/types';
 import { ProjectedBattleUnit } from './render/BattleArenaLayer';
 import {
@@ -107,13 +140,24 @@ import {
   loadMapFromFileBytesAsync,
   recomputeReportTextureWarnings,
 } from './terrain/w3xLoader';
+import {
+  FpsState,
+  FpsWorldBundle,
+  GAME_TEMPLATES,
+  GameTemplateId,
+  ZeldaState,
+  ZeldaWorldBundle,
+} from './templates/types';
+import { createInitialZeldaState, createZeldaWorldBundle } from './templates/zeldaTemplate';
+import { createFpsWorldBundle, createInitialFpsState } from './templates/fpsTemplate';
 
 const SAVE_STORAGE_KEY = 'soulcraft_rpg_vertical_slice_v1';
 
 type EditorMapSource =
   | { kind: 'game'; mapId: MapId }
   | { kind: 'demo'; size: 32 | 64 | 128 }
-  | { kind: 'imported'; name: string };
+  | { kind: 'imported'; name: string }
+  | { kind: 'template'; templateId: Exclude<GameTemplateId, 'pokemon_rpg'>; name: string };
 
 function createDemoTerrainMap(size: 32 | 64 | 128): TerrainMapData {
   const map = createTerrainMap(size, size, {
@@ -357,6 +401,14 @@ export default function App() {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuInitialTab, setMenuInitialTab] = useState<MenuTab>('party');
+  const [activeTemplateId, setActiveTemplateId] = useState<GameTemplateId>('pokemon_rpg');
+  const activeTemplateIdRef = useRef<GameTemplateId>('pokemon_rpg');
+  activeTemplateIdRef.current = activeTemplateId;
+  const [zeldaState, setZeldaState] = useState<ZeldaState | null>(null);
+  const [fpsState, setFpsState] = useState<FpsState | null>(null);
+  const [fpsPointerLocked, setFpsPointerLocked] = useState(false);
+  const zeldaBundleRef = useRef<ZeldaWorldBundle | null>(null);
+  const fpsBundleRef = useRef<FpsWorldBundle | null>(null);
   const [battleProjectedMarkers, setBattleProjectedMarkers] = useState<ProjectedBattleUnit[]>([]);
   const lastBattleMarkersSigRef = useRef('');
   const [hoveredBattleCell, setHoveredBattleCell] = useState<{ gx: number; gy: number } | null>(
@@ -449,15 +501,236 @@ export default function App() {
     selectedPlayerIndex: 0,
     propInteractionMode: 'place',
     gizmoMode: 'scale',
+    selectedActorPresetId: 'torch_light',
   });
   const [hoverInfo, setHoverInfo] = useState<HoverVertexInfo | null>(null);
   const [selectedPlacedObject, setSelectedPlacedObject] =
     useState<PlacedObjectSummary | null>(null);
+  const [selectedActor, setSelectedActor] = useState<EngineActor | null>(null);
   const [customModelNames, setCustomModelNames] = useState<string[]>([]);
   const [modelsSnapshot, setModelsSnapshot] = useState<ModelRegistrySnapshot | null>(null);
   const [modelsModalOpen, setModelsModalOpen] = useState(false);
   const [riggingModalOpen, setRiggingModalOpen] = useState(false);
+  const [hiveModalOpen, setHiveModalOpen] = useState(false);
+  const [vfxQualityPreset, setVfxQualityPreset] = useState<VfxQualityPreset>(() =>
+    loadSavedVfxQualityPreset()
+  );
+  const [vfxHudState, setVfxHudState] = useState<{
+    flash: ScreenFlashState;
+    reaction: ReactionBannerState | null;
+    metrics: VfxEngineMetrics;
+  } | null>(null);
+  const [hiveOverrides, setHiveOverrides] = useState<{
+    projectile: CustomHiveVfxOverride | null;
+    impact: CustomHiveVfxOverride | null;
+    aura: CustomHiveVfxOverride | null;
+  }>({ projectile: null, impact: null, aura: null });
   const [headerCollapsed, setHeaderCollapsed] = useState(false);
+  const [engineEnv, setEngineEnv] = useState<EngineEnvironmentSettings>(() =>
+    createDefaultEngineEnvironment('daylight')
+  );
+  const [viewportShadingMode, setViewportShadingMode] = useState<ViewportShadingMode>('lit');
+  const [gridSnap, setGridSnap] = useState<number>(0);
+  const [rotSnapDeg, setRotSnapDeg] = useState<number>(0);
+  const [editorSimEnabled, setEditorSimEnabled] = useState<boolean>(true);
+  const [engineNotice, setEngineNotice] = useState<string | null>(null);
+  const engineNoticeTimerRef = useRef<number | null>(null);
+  const [outlinerNodes, setOutlinerNodes] = useState<SceneOutlinerNode[]>([]);
+  const [leftDockTab, setLeftDockTab] = useState<'brushes' | 'outliner'>('brushes');
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<EngineInspectorTab>('inspector');
+
+  const [aiDirectorOpen, setAiDirectorOpen] = useState(false);
+  const [assetLibraryOpen, setAssetLibraryOpen] = useState(false);
+  const [plugAndPlayOpen, setPlugAndPlayOpen] = useState(false);
+  const [plugAndPlayRules, setPlugAndPlayRules] = useState<PlugAndPlayLogicRule[]>([]);
+
+  const showEngineNotice = useCallback((msg: string) => {
+    setEngineNotice(msg);
+    if (engineNoticeTimerRef.current !== null) {
+      window.clearTimeout(engineNoticeTimerRef.current);
+    }
+    engineNoticeTimerRef.current = window.setTimeout(() => {
+      setEngineNotice(null);
+    }, 3600);
+  }, []);
+
+  const handleEngineEnvChange = useCallback((next: EngineEnvironmentSettings) => {
+    setEngineEnv(next);
+    controllerRef.current?.setEnvironmentSettings(next);
+  }, []);
+
+  const handleApplyEngineOperations = useCallback(
+    (ops: EngineOperation[]) => {
+      if (!controllerRef.current) return;
+      const target = {
+        terrain: editorMapDataRef.current,
+        environment: engineEnv,
+        logicRules: plugAndPlayRules,
+        objectives: [],
+        templateId: activeTemplateIdRef.current,
+        addProp: (placement: MapPropPlacement) => {
+          controllerRef.current?.addPlacedPropProgrammatic(placement);
+        },
+        editPropsMatching: (match: string, patch: any) => {
+          return controllerRef.current?.editPropsMatching(match, patch) ?? 0;
+        },
+        deletePropsMatching: (match: string) => {
+          return controllerRef.current?.deletePropsMatching(match) ?? 0;
+        },
+        addActor: (actor: EngineActor) => {
+          const presetId =
+            actor.kind === 'point_light'
+              ? 'torch_light'
+              : actor.kind === 'trigger_zone'
+                ? 'trigger_dialogue'
+                : actor.kind === 'vfx_emitter'
+                  ? 'vfx_flame'
+                  : 'player_spawn';
+          controllerRef.current?.addEngineActor(presetId as any, actor.worldX, actor.worldY);
+        },
+        editActorsMatching: (match: string, patch: any) => {
+          return controllerRef.current?.editActorsMatching(match, patch) ?? 0;
+        },
+        deleteActorsMatching: (match: string) => {
+          return controllerRef.current?.deleteActorsMatching(match) ?? 0;
+        },
+        getActorCount: () => outlinerNodes.filter((n) => Boolean(n.actorId)).length,
+        getPropCount: () => outlinerNodes.filter((n) => n.kind === 'prop').length,
+        getHasPlayerSpawn: () => outlinerNodes.some((n) => n.label.toLowerCase().includes('spawn')),
+        onTerrainMutated: () => {
+          setEditorMapData(cloneTerrainMap(editorMapDataRef.current));
+        },
+        onEnvironmentMutated: (env: EngineEnvironmentSettings) => {
+          handleEngineEnvChange(env);
+        },
+        onLogicRulesMutated: (rules: PlugAndPlayLogicRule[]) => {
+          setPlugAndPlayRules(rules);
+        },
+        onTemplateSwitchRequested: (tid: GameTemplateId) => {
+          setActiveTemplateId(tid);
+        },
+      };
+
+      const summary = executeEngineOperations(ops, target);
+      showEngineNotice(`IA aplicada: ${summary.appliedCount} operaciones ejecutadas.`);
+      sfx.playElementalReaction();
+    },
+    [engineEnv, plugAndPlayRules, handleEngineEnvChange, showEngineNotice]
+  );
+
+  const handleShadingModeChange = useCallback((mode: ViewportShadingMode) => {
+    setViewportShadingMode(mode);
+    controllerRef.current?.setViewportShadingMode(mode);
+  }, []);
+
+  const handleGridSnapChange = useCallback((snap: number) => {
+    setGridSnap(snap);
+    controllerRef.current?.setSnapSettings({ translationSnap: snap });
+  }, []);
+
+  const handleRotSnapChange = useCallback((deg: number) => {
+    setRotSnapDeg(deg);
+    controllerRef.current?.setSnapSettings({ rotationSnapDeg: deg });
+  }, []);
+
+  const handleToggleEditorSim = useCallback(() => {
+    setEditorSimEnabled((prev) => {
+      const next = !prev;
+      controllerRef.current?.setEditorSimulationEnabled(next);
+      return next;
+    });
+  }, []);
+
+  const onTriggerActionRef = useRef<(actor: EngineActor) => void>(() => {});
+  onTriggerActionRef.current = (actor: EngineActor) => {
+    const action = actor.action ?? 'spawn_vfx';
+    if (action === 'set_atmosphere') {
+      const preset = actor.atmospherePreset ?? 'storm';
+      handleEngineEnvChange({ ...ENGINE_ENVIRONMENT_PRESETS[preset] });
+      showEngineNotice(`Atmósfera cambiada a ${preset}`);
+      sfx.playUiClick();
+      return;
+    }
+    if (action === 'show_dialogue') {
+      const speaker = actor.dialogueSpeaker?.trim() || actor.name;
+      const text =
+        actor.dialogueText?.trim() ||
+        'Evento de diálogo activado desde el motor de escena.';
+      if (appModeRef.current === 'playing') {
+        const next: GameState = {
+          ...gameStateRef.current,
+          dialogue: {
+            lines: [{ speaker, role: 'Evento', text }],
+            currentIndex: 0,
+            onFinishAction: 'none',
+          },
+        };
+        gameStateRef.current = next;
+        controllerRef.current?.setGameStateSnapshot(next);
+        setGameState(next);
+      } else {
+        showEngineNotice(`${speaker}: "${text}"`);
+      }
+      sfx.playUiClick();
+      return;
+    }
+    if (action === 'heal_party') {
+      const prev = gameStateRef.current;
+      const healedParty = prev.party.map((c) => ({ ...c, currentHp: c.maxHp }));
+      const next: GameState = {
+        ...prev,
+        party: healedParty,
+        toastMessage:
+          appModeRef.current === 'playing'
+            ? `${actor.name}: equipo restaurado al 100%.`
+            : prev.toastMessage,
+      };
+      gameStateRef.current = next;
+      controllerRef.current?.setGameStateSnapshot(next);
+      setGameState(next);
+      if (appModeRef.current === 'editor') {
+        showEngineNotice(`${actor.name}: equipo restaurado y aura activada.`);
+      }
+      sfx.playHeal();
+      return;
+    }
+    if (action === 'teleport') {
+      const tx = actor.targetX ?? 0;
+      const ty = actor.targetY ?? 0;
+      if (appModeRef.current === 'playing') {
+        const next: GameState = {
+          ...gameStateRef.current,
+          player: {
+            ...gameStateRef.current.player,
+            worldX: tx,
+            worldY: ty,
+          },
+          toastMessage: `Teletransportado a (${Math.round(tx)}, ${Math.round(ty)}).`,
+        };
+        gameStateRef.current = next;
+        controllerRef.current?.setGameStateSnapshot(next);
+        setGameState(next);
+      } else {
+        controllerRef.current?.focusCameraOnWorldPoint(tx, ty);
+        showEngineNotice(`Portal -> Destino (${Math.round(tx)}, ${Math.round(ty)})`);
+      }
+      sfx.playSummonOrb();
+      return;
+    }
+    if (appModeRef.current === 'editor') {
+      showEngineNotice(`Trigger VFX (${actor.vfxElement ?? 'Fuego'}) ejecutado`);
+    }
+    sfx.playElementalReaction();
+  };
+
+  const cycleVfxQuality = useCallback(() => {
+    const order: VfxQualityPreset[] = ['auto', 'low', 'medium', 'high'];
+    const next = order[(order.indexOf(vfxQualityPreset) + 1) % order.length];
+    setVfxQualityPreset(next);
+    controllerRef.current?.setVfxQualityPreset(next);
+    sfx.playUiClick();
+  }, [vfxQualityPreset]);
 
   const displayRef = useRef({ showGrid, wireframe });
   displayRef.current = { showGrid, wireframe };
@@ -470,8 +743,14 @@ export default function App() {
     shallowWaterCount: 0,
     deepWaterCount: 0,
     drawCalls: 0,
+    triangles: 0,
+    geometries: 0,
+    textures: 0,
+    frameMs: 0,
     fps: 0,
     isSoftwareGl: false,
+    bloomActive: false,
+    shadowsActive: false,
   });
 
   // Mirror game state to document.body.dataset.state
@@ -506,11 +785,16 @@ export default function App() {
       } else if (prev.battle.phase !== 'defeat' && next.battle.phase === 'defeat') {
         sfx.playBattleDefeat();
       } else {
+        const isNewUltimateCue =
+          next.battle.lastVfxCue?.kind === 'ultimate' &&
+          next.battle.lastVfxCue.seq !== prev.battle.lastVfxCue?.seq;
         const prevTotalHp = prev.battle.units.reduce((sum, u) => sum + Math.max(0, u.hp), 0);
         const nextTotalHp = next.battle.units.reduce((sum, u) => sum + Math.max(0, u.hp), 0);
         const prevOrbs = prev.battle.orbs.length + prev.battle.units.length;
         const nextOrbs = next.battle.orbs.length + next.battle.units.length;
-        if (nextTotalHp < prevTotalHp) {
+        if (isNewUltimateCue) {
+          sfx.playUltimateBurst();
+        } else if (nextTotalHp < prevTotalHp) {
           sfx.playAttackHit(prevTotalHp - nextTotalHp >= 14);
         } else if (nextTotalHp > prevTotalHp) {
           sfx.playHeal();
@@ -798,11 +1082,49 @@ export default function App() {
           setBattleProjectedMarkers(markers);
         }
       },
+      onVfxHudState: (nextVfx) => setVfxHudState(nextVfx),
+      onZeldaStateChange: (nextZelda) => setZeldaState(nextZelda),
+      onFpsStateChange: (nextFps) => setFpsState(nextFps),
+      onPointerLockChange: (locked) => setFpsPointerLocked(locked),
+      onTemplateEvents: (tplId, events) => {
+        if (tplId === 'zelda_arpg') {
+          if (events.includes('victory')) sfx.playBattleVictory();
+          else if (events.includes('switch')) sfx.playSummonOrb();
+          else if (events.includes('pickup')) sfx.playHeal();
+          else if (events.includes('hurt')) sfx.playAttackHit(true);
+          else if (events.includes('hit')) sfx.playAttackHit(false);
+          else if (events.includes('sword') || events.includes('dash')) sfx.playMoveStep();
+        } else if (tplId === 'fps_arena') {
+          if (events.includes('victory')) sfx.playBattleVictory();
+          else if (events.includes('explosion')) sfx.playUltimateBurst();
+          else if (events.includes('wave')) sfx.playSummonOrb();
+          else if (events.includes('hurt')) sfx.playAttackHit(true);
+          else if (events.includes('hit')) sfx.playAttackHit(false);
+          else if (events.includes('plasma')) sfx.playElementalReaction();
+          else if (events.includes('shoot')) sfx.playMoveStep();
+          else if (events.includes('reload')) sfx.playUiClick();
+        }
+      },
       onStats: (nextStats) => setStats(nextStats),
       onHoverVertex: (info) => setHoverInfo(info),
       onCustomModelsChanged: (names: string[]) => setCustomModelNames(names),
       onModelsSnapshot: (snapshot: ModelRegistrySnapshot) => setModelsSnapshot(snapshot),
-      onSelectedPlacedObjectChange: (selected) => setSelectedPlacedObject(selected),
+      onSelectedPlacedObjectChange: (selected) => {
+        setSelectedPlacedObject(selected);
+        if (selected) {
+          setInspectorTab('inspector');
+        }
+      },
+      onSelectedActorChange: (actor) => {
+        setSelectedActor(actor);
+        if (actor) {
+          setInspectorTab('inspector');
+        }
+      },
+      onTriggerAction: (actor) => onTriggerActionRef.current(actor),
+      onOutlinerChange: (nodes) => setOutlinerNodes(nodes),
+      onEnvironmentChange: (nextEnv) => setEngineEnv(nextEnv),
+      initialEnvironment: engineEnv,
       onStrokeCommitted: (beforeVertices: TerrainVertex[], settings: EditorBrushSettings) => {
         if (historyRef.current.recordStroke(settings.category, beforeVertices, editorMapDataRef.current)) {
           setHistoryCounts({
@@ -817,6 +1139,9 @@ export default function App() {
     return () => {
       if (transitionTimerRef.current !== null) {
         window.clearTimeout(transitionTimerRef.current);
+      }
+      if (engineNoticeTimerRef.current !== null) {
+        window.clearTimeout(engineNoticeTimerRef.current);
       }
       controller.dispose();
       controllerRef.current = null;
@@ -864,15 +1189,205 @@ export default function App() {
     [textureTable]
   );
 
+  const launchTemplate = useCallback(
+    async (
+      templateId: GameTemplateId,
+      targetMode: 'playing' | 'editor',
+      preserveEditedScene = false
+    ) => {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      sfx.playUiClick();
+      const controller = controllerRef.current;
+      activeTemplateIdRef.current = templateId;
+      setActiveTemplateId(templateId);
+      setMenuOpen(false);
+
+      if (!preserveEditedScene) {
+        const meta = GAME_TEMPLATES.find((t) => t.id === templateId);
+        if (meta) {
+          handleEngineEnvChange({ ...ENGINE_ENVIRONMENT_PRESETS[meta.recommendedAtmosphere] });
+        }
+      }
+
+      if (templateId === 'pokemon_rpg') {
+        zeldaBundleRef.current = null;
+        fpsBundleRef.current = null;
+        setZeldaState(null);
+        setFpsState(null);
+        controller?.setActiveTemplateMode('pokemon_rpg');
+        if (targetMode === 'editor') {
+          setAppMode('editor');
+          appModeRef.current = 'editor';
+          loadGameMapIntoEditor(gameStateRef.current.player.mapId);
+          controller?.loadEngineActors([]);
+        } else {
+          const mapId = gameStateRef.current.player.mapId;
+          const nextSrc: EditorMapSource = { kind: 'game', mapId };
+          setEditorSource(nextSrc);
+          editorSourceRef.current = nextSrc;
+          setAppMode('playing');
+          appModeRef.current = 'playing';
+          if (controller) {
+            controller.loadEngineActors([]);
+            controller.loadPlacedProps([]);
+            await controller.setMap(WORLD_MAPS[mapId].terrain, {
+              showGrid: false,
+              wireframe: false,
+              textureTable,
+              extras: null,
+              frameCamera: false,
+            });
+            controller.setGameStateSnapshot(gameStateRef.current);
+            controller.setAppMode('playing');
+          }
+        }
+        return;
+      }
+
+      if (templateId === 'zelda_arpg') {
+        let bundle = zeldaBundleRef.current;
+        if (!preserveEditedScene || !bundle) {
+          bundle = createZeldaWorldBundle();
+        } else if (controller) {
+          bundle = {
+            ...bundle,
+            terrain: cloneTerrainMap(editorMapDataRef.current),
+            props: controller.exportPlacedProps(),
+            actors: controller.exportEngineActors(),
+          };
+        }
+        zeldaBundleRef.current = bundle;
+        const spawn = bundle.actors.find((a) => a.kind === 'player_spawn');
+        const nextZelda = createInitialZeldaState(spawn?.worldX ?? 0, spawn?.worldY ?? -760);
+        setZeldaState(nextZelda);
+        setFpsState(null);
+
+        const nextSrc: EditorMapSource = {
+          kind: 'template',
+          templateId: 'zelda_arpg',
+          name: 'Bastión de Brasa (Zelda)',
+        };
+        setEditorSource(nextSrc);
+        editorSourceRef.current = nextSrc;
+        historyRef.current.clear();
+        setHistoryCounts({ undo: 0, redo: 0 });
+        setImportedExtras(null);
+        setImportReport(null);
+        lastSentEditorMapRef.current = bundle.terrain;
+        setEditorMapData(bundle.terrain);
+        editorMapDataRef.current = bundle.terrain;
+
+        setAppMode(targetMode);
+        appModeRef.current = targetMode;
+        if (controller) {
+          controller.setEditorGameMapPreview(null);
+          await controller.setMap(bundle.terrain, {
+            showGrid: targetMode === 'editor' ? displayRef.current.showGrid : false,
+            wireframe: targetMode === 'editor' ? displayRef.current.wireframe : false,
+            textureTable,
+            extras: null,
+            frameCamera: targetMode === 'editor',
+          });
+          controller.loadPlacedProps(bundle.props);
+          controller.loadEngineActors(bundle.actors);
+          controller.setAppMode(targetMode);
+          controller.setActiveTemplateMode('zelda_arpg', {
+            zeldaBundle: bundle,
+            zeldaState: nextZelda,
+          });
+        }
+        return;
+      }
+
+      if (templateId === 'fps_arena') {
+        let bundle = fpsBundleRef.current;
+        if (!preserveEditedScene || !bundle) {
+          bundle = createFpsWorldBundle();
+        } else if (controller) {
+          bundle = {
+            ...bundle,
+            terrain: cloneTerrainMap(editorMapDataRef.current),
+            props: controller.exportPlacedProps(),
+            actors: controller.exportEngineActors(),
+          };
+        }
+        fpsBundleRef.current = bundle;
+        const spawn = bundle.actors.find((a) => a.kind === 'player_spawn');
+        const nextFps = createInitialFpsState(spawn?.worldX ?? 0, spawn?.worldY ?? -680);
+        setFpsState(nextFps);
+        setZeldaState(null);
+
+        const nextSrc: EditorMapSource = {
+          kind: 'template',
+          templateId: 'fps_arena',
+          name: 'Asalto Arcano (FPS)',
+        };
+        setEditorSource(nextSrc);
+        editorSourceRef.current = nextSrc;
+        historyRef.current.clear();
+        setHistoryCounts({ undo: 0, redo: 0 });
+        setImportedExtras(null);
+        setImportReport(null);
+        lastSentEditorMapRef.current = bundle.terrain;
+        setEditorMapData(bundle.terrain);
+        editorMapDataRef.current = bundle.terrain;
+
+        setAppMode(targetMode);
+        appModeRef.current = targetMode;
+        if (controller) {
+          controller.setEditorGameMapPreview(null);
+          await controller.setMap(bundle.terrain, {
+            showGrid: targetMode === 'editor' ? displayRef.current.showGrid : false,
+            wireframe: targetMode === 'editor' ? displayRef.current.wireframe : false,
+            textureTable,
+            extras: null,
+            frameCamera: targetMode === 'editor',
+          });
+          controller.loadPlacedProps(bundle.props);
+          controller.loadEngineActors(bundle.actors);
+          controller.setAppMode(targetMode);
+          controller.setActiveTemplateMode('fps_arena', {
+            fpsBundle: bundle,
+            fpsState: nextFps,
+          });
+        }
+      }
+    },
+    [handleEngineEnvChange, loadGameMapIntoEditor, textureTable]
+  );
+
   // Sync mode changes with Three.js scene
   const switchAppMode = useCallback(
     (nextMode: AppScreenMode) => {
       const prevMode = appModeRef.current;
       let returnNotice: string | null = null;
+      const curTpl = activeTemplateIdRef.current;
+
+      if (prevMode === 'editor' && nextMode === 'playing' && curTpl !== 'pokemon_rpg') {
+        void launchTemplate(curTpl, 'playing', true);
+        return;
+      }
+
       if (prevMode === 'editor' && nextMode !== 'editor') {
         const src = editorSourceRef.current;
         syncActiveGameMapFromEditor();
         if (nextMode === 'playing') {
+          const spawnActor = controllerRef.current?.getPlayerSpawnActor();
+          if (spawnActor) {
+            const nextState: GameState = {
+              ...gameStateRef.current,
+              player: {
+                ...gameStateRef.current.player,
+                worldX: spawnActor.worldX,
+                worldY: spawnActor.worldY,
+                facingRad: ((spawnActor.facingDeg ?? 90) * Math.PI) / 180,
+              },
+            };
+            gameStateRef.current = nextState;
+            setGameState(nextState);
+          }
           if (src.kind === 'game' && src.mapId !== gameStateRef.current.player.mapId) {
             returnNotice = `Cambios guardados en ${WORLD_MAPS[src.mapId].name}. Estás en ${WORLD_MAPS[gameStateRef.current.player.mapId].name}.`;
           } else if (src.kind === 'demo') {
@@ -886,13 +1401,47 @@ export default function App() {
         setMenuOpen(false);
       }
 
+      if (nextMode === 'title') {
+        activeTemplateIdRef.current = 'pokemon_rpg';
+        setActiveTemplateId('pokemon_rpg');
+        setZeldaState(null);
+        setFpsState(null);
+        controllerRef.current?.setActiveTemplateMode('pokemon_rpg');
+        controllerRef.current?.loadEngineActors([]);
+        controllerRef.current?.loadPlacedProps([]);
+        setAppMode('title');
+        appModeRef.current = 'title';
+        if (controllerRef.current) {
+          void controllerRef.current.setMap(WORLD_MAPS[gameStateRef.current.player.mapId].terrain, {
+            showGrid: false,
+            wireframe: false,
+            textureTable,
+            extras: null,
+            frameCamera: false,
+          });
+          controllerRef.current.setGameStateSnapshot(gameStateRef.current);
+          controllerRef.current.setAppMode('title');
+        }
+        return;
+      }
+
       setAppMode(nextMode);
       appModeRef.current = nextMode;
       const controller = controllerRef.current;
       if (!controller) return;
 
       if (nextMode === 'editor') {
-        if (editorSourceRef.current.kind !== 'imported') {
+        if (editorSourceRef.current.kind === 'template') {
+          controller.setEditorGameMapPreview(null);
+          controller.setAppMode('editor');
+          void controller.setMap(editorMapDataRef.current, {
+            showGrid: displayRef.current.showGrid,
+            wireframe: displayRef.current.wireframe,
+            textureTable,
+            extras: null,
+            frameCamera: true,
+          });
+        } else if (editorSourceRef.current.kind !== 'imported') {
           loadGameMapIntoEditor(gameStateRef.current.player.mapId);
         } else {
           controller.setEditorGameMapPreview(null);
@@ -906,6 +1455,10 @@ export default function App() {
           });
         }
       } else {
+        if (curTpl !== 'pokemon_rpg') {
+          controller.setAppMode(nextMode);
+          return;
+        }
         if (returnNotice) {
           const nextState = { ...gameStateRef.current, toastMessage: returnNotice };
           gameStateRef.current = nextState;
@@ -922,7 +1475,7 @@ export default function App() {
         controller.setAppMode(nextMode);
       }
     },
-    [importedExtras, loadGameMapIntoEditor, syncActiveGameMapFromEditor, textureTable]
+    [importedExtras, launchTemplate, loadGameMapIntoEditor, syncActiveGameMapFromEditor, textureTable]
   );
 
   useEffect(() => {
@@ -1023,7 +1576,7 @@ export default function App() {
       if (tag === 'input' && (activeEl as HTMLInputElement).type !== 'range') return;
 
       if (appModeRef.current === 'title') {
-        if (e.code === 'Enter' || e.code === 'Space') {
+        if (e.code === 'Enter') {
           e.preventDefault();
           handleStartAdventure();
         }
@@ -1031,6 +1584,13 @@ export default function App() {
       }
 
       if (appModeRef.current === 'playing') {
+        if (activeTemplateIdRef.current !== 'pokemon_rpg') {
+          if (e.code === 'KeyP') {
+            e.preventDefault();
+            switchAppMode('paused');
+          }
+          return;
+        }
         if (e.code === 'Escape' || e.code === 'KeyP') {
           e.preventDefault();
           if (menuOpen) {
@@ -1083,7 +1643,16 @@ export default function App() {
       }
 
       if (appModeRef.current === 'editor') {
-        if (!(e.ctrlKey || e.metaKey)) return;
+        if (!(e.ctrlKey || e.metaKey)) {
+          if (e.code === 'Digit1') {
+            setEditorSettings((prev) => ({ ...prev, gizmoMode: 'translate' }));
+          } else if (e.code === 'Digit2') {
+            setEditorSettings((prev) => ({ ...prev, gizmoMode: 'rotate' }));
+          } else if (e.code === 'Digit3') {
+            setEditorSettings((prev) => ({ ...prev, gizmoMode: 'scale' }));
+          }
+          return;
+        }
         const key = e.key.toLowerCase();
         if (key === 'z' && !e.shiftKey) {
           e.preventDefault();
@@ -1091,6 +1660,12 @@ export default function App() {
         } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
           e.preventDefault();
           handleRedo();
+        } else if (key === 'd') {
+          e.preventDefault();
+          const dupActor = controllerRef.current?.duplicateSelectedEngineActor();
+          if (!dupActor) {
+            controllerRef.current?.duplicateSelectedPlacedObject();
+          }
         }
       }
     };
@@ -1191,6 +1766,54 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleExportSceneProject = () => {
+    const sceneName =
+      editorSource.kind === 'game'
+        ? WORLD_MAPS[editorSource.mapId].name
+        : editorSource.kind === 'imported'
+          ? editorSource.name
+          : `Demo ${mapSize}x${mapSize}`;
+    const json = controllerRef.current?.exportScenePackage(sceneName);
+    if (!json) return;
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${sceneName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.soulscene.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportSceneProject = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      if (typeof reader.result !== 'string') return;
+      try {
+        const doc = parseEngineSceneDocument(reader.result);
+        historyRef.current.clear();
+        setHistoryCounts({ undo: 0, redo: 0 });
+        setErrorMessage(null);
+        setImportedExtras(null);
+        setImportReport(null);
+        const nextSrc: EditorMapSource = { kind: 'imported', name: doc.name };
+        setEditorSource(nextSrc);
+        editorSourceRef.current = nextSrc;
+        lastSentEditorMapRef.current = doc.terrain;
+        setEditorMapData(doc.terrain);
+        setEngineEnv(doc.environment);
+        setViewportShadingMode(doc.shadingMode ?? 'lit');
+        controllerRef.current?.setEditorGameMapPreview(null);
+        await controllerRef.current?.loadScenePackage(doc);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
+    };
+    reader.readAsText(file);
+  };
+
   const openTextureModal = () => {
     setTextureJsonDraft(stringifyTextureMappingTable(textureTable));
     setTextureJsonError(null);
@@ -1269,56 +1892,39 @@ export default function App() {
 
       {/* ==================== TITLE SCREEN ==================== */}
       {appMode === 'title' && (
-        <div
-          data-testid="title-screen"
-          className="fixed inset-0 z-30 flex flex-col justify-between p-5 sm:p-10 pointer-events-none"
-        >
-          <div className="animate-pop-in max-w-lg rounded-2xl bg-slate-950/90 border border-slate-700/80 shadow-2xl p-5 sm:p-7 pointer-events-auto">
-            <div className="flex items-center gap-4">
-              <TitleEmblem className="w-14 h-14 sm:w-16 sm:h-16 shrink-0" />
-              <div>
-                <h1 className="font-display text-2xl sm:text-4xl font-extrabold tracking-tight text-slate-50">
-                  Soulcraft: Brisa
-                </h1>
-                <p className="text-xs sm:text-sm text-slate-300 mt-1">
-                  Aventura 3D de Entrenadores y Editor de Terreno Warcraft III
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-6 flex flex-col sm:flex-row gap-3">
-              <button
-                type="button"
-                data-start="true"
-                onClick={handleStartAdventure}
-                className="min-h-[52px] flex-1 px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-base flex items-center justify-center gap-2 shadow-lg transition active:scale-95 whitespace-nowrap"
-              >
-                <Play className="w-5 h-5 fill-current" />
-                <span>Jugar Aventura</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="open-editor-from-title"
-                onClick={() => switchAppMode('editor')}
-                className="min-h-[52px] px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-display font-semibold text-sm flex items-center justify-center gap-2 transition active:scale-95 whitespace-nowrap"
-              >
-                <Brush className="w-4 h-4 text-amber-400" />
-                <span>Editor de Mapas</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="text-center sm:text-left">
-            <span className="inline-block px-3 py-1.5 rounded-lg bg-slate-950/85 text-xs text-slate-300">
-              WASD / Joystick Mover · Espacio / E Interactuar · M Menú · Esc Pausa
-            </span>
-          </div>
-        </div>
+        <TitleTemplateHub
+          engineEnv={engineEnv}
+          sfxMuted={sfxMuted}
+          onToggleMute={toggleSfxMute}
+          onChangeAtmosphere={handleEngineEnvChange}
+          onPlayTemplate={(tplId) => void launchTemplate(tplId, 'playing')}
+          onEditTemplate={(tplId) => void launchTemplate(tplId, 'editor')}
+          onOpenStudio={() => switchAppMode('editor')}
+        />
       )}
 
-      {/* ==================== PLAYING HUD ==================== */}
-      {appMode === 'playing' && (
+      {/* ==================== TEMPLATE ACTION HUD (ZELDA & FPS) ==================== */}
+      {appMode === 'playing' && activeTemplateId !== 'pokemon_rpg' && (
+        <TemplateHudOverlay
+          templateId={activeTemplateId}
+          zeldaState={zeldaState}
+          fpsState={fpsState}
+          fpsPointerLocked={fpsPointerLocked}
+          sfxMuted={sfxMuted}
+          onToggleMute={toggleSfxMute}
+          onAction={(action: TemplateHudAction) =>
+            controllerRef.current?.triggerTemplateAction(action)
+          }
+          onJoystickMove={(vx, vy) => controllerRef.current?.setVirtualJoystick(vx, vy)}
+          onRetry={() => void launchTemplate(activeTemplateId, 'playing', true)}
+          onOpenEditor={() => switchAppMode('editor')}
+          onBackToTitle={() => switchAppMode('title')}
+          onRequestPointerLock={() => controllerRef.current?.requestFpsPointerLock()}
+        />
+      )}
+
+      {/* ==================== PLAYING HUD (POKEMON RPG) ==================== */}
+      {appMode === 'playing' && activeTemplateId === 'pokemon_rpg' && (
         <div className="fixed inset-0 z-20 pointer-events-none">
           {/* Compact Top Bar (hidden during 3D Tactical Battle) */}
           {!gameState.battle && (
@@ -1523,6 +2129,10 @@ export default function App() {
               inventory={gameState.inventory}
               projectedMarkers={battleProjectedMarkers}
               hoveredCell={hoveredBattleCell}
+              vfxHudState={vfxHudState}
+              vfxQualityPreset={vfxQualityPreset}
+              onCycleVfxQuality={cycleVfxQuality}
+              onOpenHiveWorkshop={() => setHiveModalOpen(true)}
               onOrbitCamera={(deg) => controllerRef.current?.orbitBattleCamera(deg)}
               onResetCamera={() => controllerRef.current?.resetBattleCamera()}
               onSelectUnit={(unitId) =>
@@ -1640,48 +2250,50 @@ export default function App() {
       {/* ==================== MAP EDITOR UI ==================== */}
       {appMode === 'editor' && (
         <>
-          <div className="absolute top-3 left-3 right-3 z-20 flex flex-col gap-3 pointer-events-none">
-            <header className="flex flex-col gap-2.5 px-4 py-2.5 rounded-xl bg-stone-950/90 border border-stone-800 shadow-lg pointer-events-auto select-none">
+          <div className="absolute top-3 left-3 right-3 z-20 flex flex-col gap-2.5 pointer-events-none">
+            <header className="flex flex-col gap-2 px-3.5 py-2 rounded-lg bg-stone-950/95 border border-stone-800 shadow-xl pointer-events-auto select-none">
               <div className="flex items-center justify-between gap-3">
                 <div
-                  className="flex items-center gap-2.5 cursor-pointer"
+                  className="flex items-center gap-2.5 cursor-pointer min-w-0"
                   onClick={() => setHeaderCollapsed(!headerCollapsed)}
                 >
-                  <Layers className="w-5 h-5 text-amber-400 shrink-0" />
-                  <div>
-                    <h1 className="text-sm font-bold tracking-wide text-stone-50">
+                  <Layers className="w-4 h-4 text-amber-400 shrink-0" />
+                  <div className="min-w-0">
+                    <h1 className="text-sm font-bold tracking-wide text-stone-50 truncate">
                       {editorSource.kind === 'game'
-                        ? `Editor de Mapas — ${WORLD_MAPS[editorSource.mapId].name} (${dims.width}×${dims.height})`
-                        : editorSource.kind === 'imported'
-                          ? `Editor de Mapas — ${editorSource.name} (${dims.width}×${dims.height})`
-                          : `Motor RTS — Demo (${dims.width}×${dims.height})`}
+                        ? `Soulcraft Engine — ${WORLD_MAPS[editorSource.mapId].name} (${dims.width}×${dims.height})`
+                        : editorSource.kind === 'imported' || editorSource.kind === 'template'
+                          ? `Soulcraft Engine — ${editorSource.name} (${dims.width}×${dims.height})`
+                          : `Soulcraft Engine — Demo (${dims.width}×${dims.height})`}
                     </h1>
                     {!headerCollapsed && (
-                      <p className="text-xs text-stone-400">
-                        v{editorMapData.version} • {stats.tileCount} suelo • {stats.cliffCount} acantilados • {stats.rampCount} rampas • {stats.waterTileCount} agua • {stats.drawCalls} draw calls
+                      <p className="text-[11px] font-mono tabular-nums text-stone-400 truncate">
+                        {stats.fps} FPS ({stats.frameMs.toFixed(1)} ms) · {stats.drawCalls} calls ·{' '}
+                        {stats.triangles.toLocaleString()} tris · {stats.tileCount} suelo ·{' '}
+                        {stats.waterTileCount} agua
                       </p>
                     )}
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     data-testid="return-to-game-button"
                     onClick={() => switchAppMode('playing')}
-                    className="min-h-[36px] px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap"
+                    className="min-h-[34px] px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap"
                   >
-                    <Gamepad2 className="w-3.5 h-3.5" />
-                    <span>Volver al Juego</span>
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>Probar Juego</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setHeaderCollapsed(!headerCollapsed)}
                     aria-label={headerCollapsed ? 'Expandir menú superior' : 'Minimizar menú superior'}
-                    className="px-2 py-1 rounded-md bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 text-xs font-medium flex items-center gap-1 transition"
+                    className="px-2.5 py-1.5 rounded bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 text-xs font-medium flex items-center gap-1 transition"
                   >
-                    <span>{headerCollapsed ? 'Mostrar Menú' : 'Minimizar'}</span>
+                    <span>{headerCollapsed ? 'Menú' : 'Ocultar'}</span>
                     {headerCollapsed ? (
                       <ChevronDown className="w-3.5 h-3.5" />
                     ) : (
@@ -1692,9 +2304,9 @@ export default function App() {
               </div>
 
               {!headerCollapsed && (
-                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-stone-800/80">
+                <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-stone-800">
                   <div
-                    className="inline-flex rounded-lg bg-stone-900 border border-stone-700 p-0.5"
+                    className="inline-flex rounded bg-stone-900 border border-stone-800 p-0.5"
                     role="group"
                     aria-label="Mapas del juego"
                   >
@@ -1707,7 +2319,7 @@ export default function App() {
                           type="button"
                           data-testid={`editor-game-map-${id}`}
                           onClick={() => handleSelectGameMapInEditor(id)}
-                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
+                          className={`px-2 py-1 rounded-sm text-xs font-semibold transition whitespace-nowrap ${
                             active
                               ? 'bg-emerald-500 text-stone-950'
                               : 'text-stone-200 hover:bg-stone-800'
@@ -1720,7 +2332,7 @@ export default function App() {
                   </div>
 
                   <div
-                    className="inline-flex rounded-lg bg-stone-900 border border-stone-700 p-0.5"
+                    className="inline-flex rounded bg-stone-900 border border-stone-800 p-0.5"
                     role="group"
                     aria-label="Plantillas de terreno demo"
                   >
@@ -1729,7 +2341,7 @@ export default function App() {
                         key={s}
                         type="button"
                         onClick={() => handleMapSizeChange(s)}
-                        className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
+                        className={`px-2 py-1 rounded-sm text-xs font-semibold transition ${
                           editorSource.kind === 'demo' && mapSize === s
                             ? 'bg-amber-500 text-stone-950'
                             : 'text-stone-300 hover:bg-stone-800'
@@ -1749,10 +2361,10 @@ export default function App() {
                       }))
                     }
                     aria-pressed={editorSettings.category !== 'navigate'}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition ${
                       editorSettings.category !== 'navigate'
                         ? 'bg-amber-500 border-amber-400 text-stone-950 font-semibold'
-                        : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                        : 'bg-stone-900 border-stone-800 text-stone-200 hover:bg-stone-800'
                     }`}
                   >
                     <Brush className="w-3.5 h-3.5" />
@@ -1763,10 +2375,10 @@ export default function App() {
                     type="button"
                     onClick={() => setShowGrid((prev) => !prev)}
                     aria-pressed={showGrid}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition ${
                       showGrid
                         ? 'bg-amber-600 border-amber-500 text-stone-950 font-semibold'
-                        : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                        : 'bg-stone-900 border-stone-800 text-stone-200 hover:bg-stone-800'
                     }`}
                   >
                     <Grid3X3 className="w-3.5 h-3.5" />
@@ -1777,14 +2389,145 @@ export default function App() {
                     type="button"
                     onClick={() => setWireframe((prev) => !prev)}
                     aria-pressed={wireframe}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition ${
                       wireframe
                         ? 'bg-amber-600 border-amber-500 text-stone-950 font-semibold'
-                        : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                        : 'bg-stone-900 border-stone-800 text-stone-200 hover:bg-stone-800'
                     }`}
                   >
                     <Eye className="w-3.5 h-3.5" />
                     <span>Malla</span>
+                  </button>
+
+                  {/* Quick Atmosphere & Render Controls */}
+                  <div
+                    className="inline-flex items-center rounded bg-stone-900 border border-stone-800 p-0.5"
+                    role="group"
+                    aria-label="Atmósfera rápida"
+                  >
+                    {(
+                      [
+                        { id: 'daylight', label: 'Día' },
+                        { id: 'sunset', label: 'Atardecer' },
+                        { id: 'night', label: 'Noche' },
+                        { id: 'storm', label: 'Tormenta' },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          handleEngineEnvChange({ ...ENGINE_ENVIRONMENT_PRESETS[p.id] })
+                        }
+                        className={`px-2 py-1 rounded-sm text-xs font-medium transition ${
+                          engineEnv.preset === p.id
+                            ? 'bg-sky-500 text-stone-950 font-semibold'
+                            : 'text-stone-300 hover:bg-stone-800'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleEngineEnvChange({
+                        ...engineEnv,
+                        shadowsEnabled: !engineEnv.shadowsEnabled,
+                      })
+                    }
+                    aria-pressed={engineEnv.shadowsEnabled}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium border transition ${
+                      engineEnv.shadowsEnabled
+                        ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-200'
+                        : 'bg-stone-900 border-stone-800 text-stone-400 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Sun className="w-3.5 h-3.5" />
+                    <span>Sombras</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleEngineEnvChange({
+                        ...engineEnv,
+                        bloomEnabled: !engineEnv.bloomEnabled,
+                      })
+                    }
+                    aria-pressed={engineEnv.bloomEnabled}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium border transition ${
+                      engineEnv.bloomEnabled
+                        ? 'bg-amber-500/20 border-amber-500/60 text-amber-200'
+                        : 'bg-stone-900 border-stone-800 text-stone-400 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Bloom</span>
+                  </button>
+
+                  <div
+                    className="inline-flex items-center rounded bg-stone-900 border border-stone-800 p-0.5"
+                    role="group"
+                    aria-label="Sombreado Viewport"
+                  >
+                    {(
+                      [
+                        { id: 'lit', label: 'Lit' },
+                        { id: 'unlit', label: 'Unlit' },
+                        { id: 'normals', label: 'Norm' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => handleShadingModeChange(m.id)}
+                        className={`px-2 py-1 rounded-sm text-xs font-medium transition ${
+                          viewportShadingMode === m.id
+                            ? 'bg-amber-500 text-stone-950 font-semibold'
+                            : 'text-stone-300 hover:bg-stone-800'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setAiDirectorOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-bold bg-amber-500 hover:bg-amber-400 text-stone-950 shadow-lg transition"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Creador IA &amp; Harness</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAssetLibraryOpen((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition ${
+                      assetLibraryOpen
+                        ? 'bg-amber-500 border-amber-400 text-stone-950 font-semibold'
+                        : 'bg-stone-900 border-stone-800 text-stone-200 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Boxes className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Librería 3D</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPlugAndPlayOpen((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition ${
+                      plugAndPlayOpen
+                        ? 'bg-amber-500 border-amber-400 text-stone-950 font-semibold'
+                        : 'bg-stone-900 border-stone-800 text-stone-200 hover:bg-stone-800'
+                    }`}
+                  >
+                    <Zap className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Lógica P&amp;P</span>
                   </button>
 
                   {importedExtras && (
@@ -1793,10 +2536,10 @@ export default function App() {
                         type="button"
                         onClick={() => setShowMarkers((prev) => !prev)}
                         aria-pressed={showMarkers}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition ${
                           showMarkers
                             ? 'bg-emerald-600 border-emerald-500 text-white font-semibold'
-                            : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                            : 'bg-stone-900 border-stone-800 text-stone-200 hover:bg-stone-800'
                         }`}
                       >
                         <MapPin className="w-3.5 h-3.5" />
@@ -1808,10 +2551,10 @@ export default function App() {
                           type="button"
                           onClick={() => setShowPathability((prev) => !prev)}
                           aria-pressed={showPathability}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition ${
                             showPathability
                               ? 'bg-rose-600 border-rose-500 text-white font-semibold'
-                              : 'bg-stone-900 border-stone-700 text-stone-200 hover:bg-stone-800'
+                              : 'bg-stone-900 border-stone-800 text-stone-200 hover:bg-stone-800'
                           }`}
                         >
                           <Route className="w-3.5 h-3.5" />
@@ -1824,21 +2567,21 @@ export default function App() {
                   <button
                     type="button"
                     onClick={openTextureModal}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 transition"
                   >
                     <FileJson className="w-3.5 h-3.5 text-sky-400" />
-                    <span>Texturas JSON</span>
+                    <span>Texturas</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setModelsModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 transition"
                   >
                     <Boxes className="w-3.5 h-3.5 text-emerald-400" />
                     <span>Modelos 3D</span>
                     {(modelsSnapshot?.warnings.length ?? 0) > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[10px]">
+                      <span className="px-1 rounded bg-amber-500/20 text-amber-300 font-mono text-[10px]">
                         {modelsSnapshot!.warnings.length}!
                       </span>
                     )}
@@ -1847,24 +2590,54 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setRiggingModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 transition"
                   >
                     <Bone className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Estudio Rigging</span>
+                    <span>Rigging</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setHiveModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-amber-200 hover:bg-stone-800 transition"
+                  >
+                    <Flame className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Hive / VFX</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => controllerRef.current?.resetCamera()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 transition"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 transition"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Centrar cámara</span>
+                    <span>Centrar</span>
                   </button>
 
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-stone-900 border border-stone-700 text-stone-200 hover:bg-stone-800 cursor-pointer transition">
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 cursor-pointer transition">
+                    <FolderOpen className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Abrir Escena</span>
+                    <input
+                      type="file"
+                      accept=".json,.soulscene.json"
+                      onChange={handleImportSceneProject}
+                      className="hidden"
+                      aria-label="Abrir proyecto de escena (.soulscene.json)"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={handleExportSceneProject}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 transition"
+                  >
+                    <Save className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Guardar Escena</span>
+                  </button>
+
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-stone-900 border border-stone-800 text-stone-200 hover:bg-stone-800 cursor-pointer transition">
                     <Upload className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Importar mapa</span>
+                    <span>Importar .w3x</span>
                     <input
                       type="file"
                       accept=".w3e,.w3m,.w3x"
@@ -1877,7 +2650,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleExportW3E}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Exportar .w3e</span>
@@ -1887,11 +2660,12 @@ export default function App() {
             </header>
 
             <div className="flex items-start justify-between gap-3 pointer-events-none">
-              <div className="flex flex-col items-start gap-2.5 flex-1 min-w-0 pointer-events-none">
+              {/* Left Engine Dock: Brushes / Hierarchy Outliner */}
+              <div className="flex flex-col items-start gap-2 min-w-0 pointer-events-none">
                 {errorMessage && (
                   <div
                     role="alert"
-                    className="max-w-xl flex items-start gap-2.5 px-4 py-3 rounded-xl bg-red-950/95 border border-red-700 text-red-100 text-xs shadow-xl pointer-events-auto"
+                    className="max-w-xl flex items-start gap-2.5 px-4 py-3 rounded-lg bg-red-950/95 border border-red-700 text-red-100 text-xs shadow-xl pointer-events-auto"
                   >
                     <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                     <div className="flex-1 leading-relaxed">{errorMessage}</div>
@@ -1906,137 +2680,279 @@ export default function App() {
                   </div>
                 )}
 
-                {editorSettings.category !== 'navigate' && (
-                  <EditorPalette
-                    mapData={editorMapData}
-                    textureTable={textureTable}
-                    settings={editorSettings}
-                    onChange={setEditorSettings}
-                    canUndo={historyCounts.undo > 0}
-                    canRedo={historyCounts.redo > 0}
-                    undoCount={historyCounts.undo}
-                    redoCount={historyCounts.redo}
-                    onUndo={handleUndo}
-                    onRedo={handleRedo}
-                    onImportCustomModel={async (file: File) => {
-                      try {
-                        const importedName = await controllerRef.current?.importCustomModel(file);
-                        if (importedName) {
-                          setEditorSettings((prev) => ({
-                            ...prev,
-                            category: 'props',
-                            propInteractionMode: 'place',
-                            selectedPropTemplateId: `custom:${importedName}`,
-                          }));
-                        }
-                        setErrorMessage(null);
-                      } catch (err) {
-                        setErrorMessage(err instanceof Error ? err.message : String(err));
+                <div className="inline-flex rounded-md bg-stone-950/95 border border-stone-800 p-0.5 pointer-events-auto shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLeftDockTab('brushes');
+                      if (editorSettings.category === 'navigate') {
+                        setEditorSettings((prev) => ({ ...prev, category: lastEditorCategory }));
                       }
                     }}
-                    onImportModZip={async (file: File) => {
-                      try {
-                        const count = await controllerRef.current?.importModZip(file);
-                        if (count && count > 0) {
-                          const selectedId = controllerRef.current?.getSelectedPropTemplateId();
-                          if (selectedId) {
+                    className={`px-2.5 py-1 rounded-sm text-xs font-semibold flex items-center gap-1.5 transition ${
+                      leftDockTab === 'brushes' && editorSettings.category !== 'navigate'
+                        ? 'bg-amber-500 text-stone-950'
+                        : 'text-stone-300 hover:bg-stone-900'
+                    }`}
+                  >
+                    <Brush className="w-3.5 h-3.5" />
+                    <span>Pinceles y Prefabs</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tab-engine-outliner"
+                    onClick={() => setLeftDockTab('outliner')}
+                    className={`px-2.5 py-1 rounded-sm text-xs font-semibold flex items-center gap-1.5 transition ${
+                      leftDockTab === 'outliner'
+                        ? 'bg-amber-500 text-stone-950'
+                        : 'text-stone-300 hover:bg-stone-900'
+                    }`}
+                  >
+                    <ListTree className="w-3.5 h-3.5" />
+                    <span>Jerarquía ({outlinerNodes.length})</span>
+                  </button>
+                </div>
+
+                {leftDockTab === 'outliner' ? (
+                  <EngineOutlinerPanel
+                    nodes={outlinerNodes}
+                    selectedPlacedId={selectedPlacedObject?.id ?? null}
+                    selectedActorId={selectedActor?.id ?? null}
+                    onSelectPlacedObject={(id) => {
+                      controllerRef.current?.selectPlacedObject(id);
+                      if (id) {
+                        setEditorSettings((prev) => ({
+                          ...prev,
+                          category: 'props',
+                          propInteractionMode: 'select',
+                        }));
+                      }
+                    }}
+                    onSelectActor={(id) => {
+                      controllerRef.current?.selectEngineActor(id);
+                      if (id) {
+                        setInspectorTab('inspector');
+                      }
+                    }}
+                    onFocusNode={(node) => {
+                      if (node.actorId) {
+                        controllerRef.current?.focusCameraOnActor(node.actorId);
+                      } else if (node.placedId) {
+                        controllerRef.current?.focusCameraOnPlacedObject(node.placedId);
+                      } else if (node.worldX !== undefined && node.worldY !== undefined) {
+                        controllerRef.current?.focusCameraOnWorldPoint(node.worldX, node.worldY);
+                      }
+                    }}
+                    onToggleVisibility={(nodeId, visible) =>
+                      controllerRef.current?.setNodeVisibility(nodeId, visible)
+                    }
+                  />
+                ) : (
+                  editorSettings.category !== 'navigate' && (
+                    <EditorPalette
+                      mapData={editorMapData}
+                      textureTable={textureTable}
+                      settings={editorSettings}
+                      onChange={setEditorSettings}
+                      canUndo={historyCounts.undo > 0}
+                      canRedo={historyCounts.redo > 0}
+                      undoCount={historyCounts.undo}
+                      redoCount={historyCounts.redo}
+                      onUndo={handleUndo}
+                      onRedo={handleRedo}
+                      onImportCustomModel={async (file: File) => {
+                        try {
+                          const importedName = await controllerRef.current?.importCustomModel(file);
+                          if (importedName) {
                             setEditorSettings((prev) => ({
                               ...prev,
                               category: 'props',
                               propInteractionMode: 'place',
-                              selectedPropTemplateId: selectedId,
+                              selectedPropTemplateId: `custom:${importedName}`,
                             }));
                           }
+                          setErrorMessage(null);
+                        } catch (err) {
+                          setErrorMessage(err instanceof Error ? err.message : String(err));
                         }
-                        setErrorMessage(
-                          count && count > 0
-                            ? null
-                            : 'No se encontraron modelos 3D válidos en el archivo ZIP.'
-                        );
-                      } catch (err) {
-                        setErrorMessage(err instanceof Error ? err.message : String(err));
+                      }}
+                      onImportModZip={async (file: File) => {
+                        try {
+                          const count = await controllerRef.current?.importModZip(file);
+                          if (count && count > 0) {
+                            const selectedId = controllerRef.current?.getSelectedPropTemplateId();
+                            if (selectedId) {
+                              setEditorSettings((prev) => ({
+                                ...prev,
+                                category: 'props',
+                                propInteractionMode: 'place',
+                                selectedPropTemplateId: selectedId,
+                              }));
+                            }
+                          }
+                          setErrorMessage(
+                            count && count > 0
+                              ? null
+                              : 'No se encontraron modelos 3D válidos en el archivo ZIP.'
+                          );
+                        } catch (err) {
+                          setErrorMessage(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                      customModelNames={customModelNames}
+                      modelsSnapshot={modelsSnapshot}
+                      onOpenModelsModal={() => setModelsModalOpen(true)}
+                      selectedPlacedObject={selectedPlacedObject}
+                      onChangeSelectedScale={(scale) =>
+                        controllerRef.current?.updateSelectedPlacedObjectScale(scale)
                       }
-                    }}
-                    customModelNames={customModelNames}
-                    modelsSnapshot={modelsSnapshot}
-                    onOpenModelsModal={() => setModelsModalOpen(true)}
-                    selectedPlacedObject={selectedPlacedObject}
-                    onChangeSelectedScale={(scale) =>
-                      controllerRef.current?.updateSelectedPlacedObjectScale(scale)
-                    }
-                    onChangeSelectedRotation={(deg) =>
-                      controllerRef.current?.updateSelectedPlacedObjectRotation(deg)
-                    }
-                    onDeselectPlacedObject={() => controllerRef.current?.selectPlacedObject(null)}
-                    onDeleteSelectedPlacedObject={() =>
-                      controllerRef.current?.deleteSelectedPlacedObject()
-                    }
-                  />
+                      onChangeSelectedRotation={(deg) =>
+                        controllerRef.current?.updateSelectedPlacedObjectRotation(deg)
+                      }
+                      onDeselectPlacedObject={() => controllerRef.current?.selectPlacedObject(null)}
+                      onDeleteSelectedPlacedObject={() =>
+                        controllerRef.current?.deleteSelectedPlacedObject()
+                      }
+                      onAddActorAtCenter={(presetId) =>
+                        controllerRef.current?.addEngineActor(presetId)
+                      }
+                    />
+                  )
                 )}
               </div>
 
-              {importReport && (
-                <aside
-                  data-testid="import-report"
-                  className="w-96 max-w-[calc(100vw-1.5rem)] rounded-xl bg-stone-950/92 border border-stone-800 shadow-2xl text-xs text-stone-200 pointer-events-auto shrink-0"
-                >
-                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-stone-800">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[10px] uppercase">
-                          .{importReport.containerType}
-                        </span>
-                        <h2 className="font-bold text-stone-50 truncate">{importReport.mapName}</h2>
+              {/* Right Engine Dock: Import Report + Inspector / Atmosphere / Profiler */}
+              <div className="flex flex-col items-end gap-2.5 ml-auto pointer-events-none">
+                <EngineInspectorPanel
+                  collapsed={inspectorCollapsed}
+                  onToggleCollapse={() => setInspectorCollapsed((prev) => !prev)}
+                  activeTab={inspectorTab}
+                  onChangeTab={setInspectorTab}
+                  selectedObject={selectedPlacedObject}
+                  selectedActor={selectedActor}
+                  onUpdateActor={(id, patch) =>
+                    controllerRef.current?.updateEngineActor(id, patch)
+                  }
+                  onFocusActor={(id) => controllerRef.current?.focusCameraOnActor(id)}
+                  onDuplicateActor={() =>
+                    controllerRef.current?.duplicateSelectedEngineActor()
+                  }
+                  onDeleteActor={() =>
+                    controllerRef.current?.deleteSelectedEngineActor()
+                  }
+                  onTestTriggerActor={(id) =>
+                    controllerRef.current?.testTriggerActor(id)
+                  }
+                  onQuickAddActor={(presetId) =>
+                    controllerRef.current?.addEngineActor(presetId)
+                  }
+                  gizmoMode={editorSettings.gizmoMode ?? 'scale'}
+                  onChangeGizmoMode={(mode) =>
+                    setEditorSettings((prev) => ({ ...prev, gizmoMode: mode }))
+                  }
+                  onUpdatePosition={(pos) =>
+                    controllerRef.current?.updateSelectedPlacedObjectPosition(pos)
+                  }
+                  onUpdateRotationDeg={(deg) =>
+                    controllerRef.current?.updateSelectedPlacedObjectRotation(deg)
+                  }
+                  onUpdateScale={(scale) =>
+                    controllerRef.current?.updateSelectedPlacedObjectScale(scale)
+                  }
+                  onFocusSelected={() => {
+                    if (selectedPlacedObject) {
+                      controllerRef.current?.focusCameraOnPlacedObject(selectedPlacedObject.id);
+                    }
+                  }}
+                  onDuplicateSelected={() =>
+                    controllerRef.current?.duplicateSelectedPlacedObject()
+                  }
+                  onDeleteSelected={() =>
+                    controllerRef.current?.deleteSelectedPlacedObject()
+                  }
+                  environment={engineEnv}
+                  onChangeEnvironment={handleEngineEnvChange}
+                  shadingMode={viewportShadingMode}
+                  onChangeShadingMode={handleShadingModeChange}
+                  gridSnap={gridSnap}
+                  onChangeGridSnap={handleGridSnapChange}
+                  rotSnapDeg={rotSnapDeg}
+                  onChangeRotSnapDeg={handleRotSnapChange}
+                  onSelectCameraPreset={(preset) =>
+                    controllerRef.current?.setCameraPreset(preset)
+                  }
+                  editorSimEnabled={editorSimEnabled}
+                  onToggleEditorSim={handleToggleEditorSim}
+                  stats={stats}
+                  vfxQualityPreset={vfxQualityPreset}
+                  vfxMetrics={vfxHudState?.metrics}
+                  onCycleVfxQuality={cycleVfxQuality}
+                  placedCount={outlinerNodes.filter((n) => n.kind === 'prop').length}
+                  actorCount={outlinerNodes.filter((n) => Boolean(n.actorId)).length}
+                />
+
+                {importReport && (
+                  <aside
+                    data-testid="import-report"
+                    className="w-80 max-w-[calc(100vw-1.5rem)] rounded-lg bg-stone-950/95 border border-stone-800 shadow-2xl text-xs text-stone-200 pointer-events-auto shrink-0"
+                  >
+                    <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-stone-800">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[10px] uppercase">
+                            .{importReport.containerType}
+                          </span>
+                          <h2 className="font-bold text-stone-50 truncate">{importReport.mapName}</h2>
+                        </div>
+                        <p className="text-[11px] text-stone-400 truncate">{importReport.fileName}</p>
                       </div>
-                      <p className="text-[11px] text-stone-400 truncate">{importReport.fileName}</p>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setReportCollapsed((prev) => !prev)}
+                          aria-label={reportCollapsed ? 'Expandir resumen de mapa' : 'Contraer resumen de mapa'}
+                          className="p-1 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
+                        >
+                          {reportCollapsed ? (
+                            <ChevronDown className="w-4 h-4" />
+                          ) : (
+                            <ChevronUp className="w-4 h-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setImportReport(null)}
+                          aria-label="Cerrar resumen de mapa"
+                          className="p-1 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setReportCollapsed((prev) => !prev)}
-                        aria-label={reportCollapsed ? 'Expandir resumen de mapa' : 'Contraer resumen de mapa'}
-                        className="p-1 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
-                      >
-                        {reportCollapsed ? (
-                          <ChevronDown className="w-4 h-4" />
-                        ) : (
-                          <ChevronUp className="w-4 h-4" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setImportReport(null)}
-                        aria-label="Cerrar resumen de mapa"
-                        className="p-1 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {!reportCollapsed && (
-                    <div className="p-3.5 space-y-3 max-h-[70vh] overflow-y-auto select-text">
-                      <div className="grid grid-cols-2 gap-2 text-[11px]">
-                        <div className="rounded-lg bg-stone-900/90 border border-stone-800 px-2.5 py-1.5">
-                          <div className="text-stone-400">Versión .w3e</div>
-                          <div className="font-semibold text-stone-100">
-                            v{importReport.w3eVersion} ({importReport.w3eVersion >= 12 ? '8' : '7'}{' '}
-                            B/vértice)
+                    {!reportCollapsed && (
+                      <div className="p-3.5 space-y-3 max-h-[45vh] overflow-y-auto select-text">
+                        <div className="grid grid-cols-2 gap-2 text-[11px]">
+                          <div className="rounded bg-stone-900/90 border border-stone-800 px-2.5 py-1.5">
+                            <div className="text-stone-400">Versión .w3e</div>
+                            <div className="font-semibold text-stone-100">
+                              v{importReport.w3eVersion} ({importReport.w3eVersion >= 12 ? '8' : '7'}{' '}
+                              B/vértice)
+                            </div>
                           </div>
-                        </div>
-                        <div className="rounded-lg bg-stone-900/90 border border-stone-800 px-2.5 py-1.5">
-                          <div className="text-stone-400">Tamaño</div>
-                          <div className="font-semibold text-stone-100">
-                            {importReport.tilesWidth}×{importReport.tilesHeight} casillas (Tileset{' '}
-                            {importReport.tileset})
+                          <div className="rounded bg-stone-900/90 border border-stone-800 px-2.5 py-1.5">
+                            <div className="text-stone-400">Tamaño</div>
+                            <div className="font-semibold text-stone-100">
+                              {importReport.tilesWidth}×{importReport.tilesHeight} ({importReport.tileset})
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
-                  )}
-                </aside>
-              )}
+                    )}
+                  </aside>
+                )}
+              </div>
             </div>
           </div>
 
@@ -2158,13 +3074,43 @@ export default function App() {
           <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
             <div className="px-3.5 py-2 rounded-lg bg-stone-950/85 border border-stone-800 text-xs text-stone-300">
               {editorSettings.category === 'navigate'
-                ? 'Arrastrar / WASD / Flechas: mover cámara • Clic en objeto: seleccionar • Rueda: zoom'
+                ? 'Arrastrar / WASD / Flechas: mover cámara • Clic en objeto/actor: seleccionar • Rueda: zoom'
                 : editorSettings.category === 'props'
                   ? 'Clic en terreno: colocar • Clic en objeto: seleccionar y editar escala con gizmo • Supr: eliminar'
-                  : 'Clic izq.: aplicar pincel • Clic der. / WASD / Flechas: mover cámara • Rueda: zoom'}
+                  : editorSettings.category === 'actors'
+                    ? 'Clic en terreno: instanciar luz, trigger o emisor VFX • Clic en gizmo: editar lógica en Inspector'
+                    : 'Clic izq.: aplicar pincel • Clic der. / WASD / Flechas: mover cámara • Rueda: zoom'}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 ml-auto">
+              {engineNotice && (
+                <div className="px-3 py-1.5 rounded-lg bg-cyan-950/95 border border-cyan-500/60 text-xs text-cyan-100 shadow-lg pointer-events-auto">
+                  {engineNotice}
+                </div>
+              )}
+
+              {selectedActor && (
+                <div
+                  data-testid="selected-actor-hud"
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-stone-950/92 border border-cyan-500/70 text-xs text-stone-100 pointer-events-auto shadow-lg"
+                >
+                  <span className="font-semibold text-cyan-300 truncate max-w-44">
+                    {selectedActor.name}
+                  </span>
+                  <span className="font-mono text-[11px] text-stone-300">
+                    ({Math.round(selectedActor.worldX)}, {Math.round(selectedActor.worldY)})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => controllerRef.current?.selectEngineActor(null)}
+                    aria-label="Deseleccionar actor desde barra inferior"
+                    className="p-0.5 rounded hover:bg-stone-800 text-stone-400 hover:text-stone-100"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               {selectedPlacedObject && (
                 <div
                   data-testid="selected-object-hud"
@@ -2221,6 +3167,96 @@ export default function App() {
           </div>
         </>
       )}
+
+      {assetLibraryOpen && (
+        <div className="absolute top-20 left-16 z-30">
+          <AssetLibraryPanel
+            customModelNames={customModelNames}
+            onSelectAssetToPlace={(asset) => {
+              setEditorSettings((prev) => ({
+                ...prev,
+                category: 'props',
+                propInteractionMode: 'place',
+                selectedPropTemplateId: asset.id,
+              }));
+              setAssetLibraryOpen(false);
+              showEngineNotice(`Asset seleccionado: ${asset.label}`);
+            }}
+            onAddActorPreset={(presetId) => {
+              controllerRef.current?.addEngineActor(presetId as any);
+              setAssetLibraryOpen(false);
+              showEngineNotice(`Actor ${presetId} añadido al centro`);
+            }}
+          />
+        </div>
+      )}
+
+      {plugAndPlayOpen && (
+        <div className="absolute top-20 left-16 z-30">
+          <PlugAndPlayPanel
+            rules={plugAndPlayRules}
+            onChangeRules={(nextRules) => {
+              setPlugAndPlayRules(nextRules);
+              showEngineNotice(`Reglas Plug & Play actualizadas (${nextRules.length})`);
+            }}
+          />
+        </div>
+      )}
+
+      <AiDirectorModal
+        open={aiDirectorOpen}
+        onClose={() => setAiDirectorOpen(false)}
+        onApplyOperations={(ops) => handleApplyEngineOperations(ops)}
+        onSwitchTemplate={(templateId) => {
+          setActiveTemplateId(templateId);
+          showEngineNotice(`Plantilla cambiada a ${templateId}`);
+        }}
+        sceneContextSummary={{
+          templateId: activeTemplateId,
+          mapName: editorSource.kind === 'game' ? editorSource.mapId : 'custom_scene',
+          tilesWidth: editorMapData.widthInVertices - 1,
+          tilesHeight: editorMapData.heightInVertices - 1,
+          worldMinX: -((editorMapData.widthInVertices - 1) * 128) / 2,
+          worldMaxX: ((editorMapData.widthInVertices - 1) * 128) / 2,
+          worldMinY: -((editorMapData.heightInVertices - 1) * 128) / 2,
+          worldMaxY: ((editorMapData.heightInVertices - 1) * 128) / 2,
+          environment: engineEnv,
+          propCount: outlinerNodes.filter((n) => n.kind === 'prop').length,
+          propsSample: [],
+          actors: outlinerNodes
+            .filter((n) => Boolean(n.actorId))
+            .map((n) => ({
+              id: n.actorId ?? n.id,
+              kind: n.kind,
+              name: n.label,
+              x: n.worldX ?? 0,
+              y: n.worldY ?? 0,
+            })),
+          logicRules: plugAndPlayRules.map((r) => ({
+            id: r.id,
+            name: r.name,
+            trigger: r.trigger,
+            action: r.action,
+            enabled: r.enabled,
+          })),
+          objectives: [],
+        }}
+        customModelNames={customModelNames}
+      />
+
+      {/* Hive Workshop MDX/BLP Resource & VFX Importer */}
+      <HiveWorkshopModal
+        open={hiveModalOpen}
+        onClose={() => setHiveModalOpen(false)}
+        activeOverrides={hiveOverrides}
+        onAssignVfxOverride={(override, role) => {
+          setHiveOverrides((prev) => ({ ...prev, [role]: override }));
+          controllerRef.current?.applyHiveVfxOverride(override, role);
+        }}
+        onImportModelToEditor={(name, obj) => {
+          controllerRef.current?.registerCustomModel(name, obj);
+        }}
+      />
 
       {/* Non-blocking cinematic transition veil for map warps & battle entries */}
       {transitionFlash && (
