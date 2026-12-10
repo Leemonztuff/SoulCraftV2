@@ -1800,6 +1800,9 @@ export class TerrainSceneController {
         metrics: this.battleArenaLayer.getVfxMetrics(),
       });
 
+      // Reset battle center to avoid stale coordinates leaking into next battle
+      this.battleCenterX = 0;
+      this.battleCenterY = 0;
       this.restoreExplorationWorld(state.player.mapId);
       if (this.appMode !== 'editor') {
         this.snapCameraToGameMode();
